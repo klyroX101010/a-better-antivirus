@@ -1,0 +1,772 @@
+// ABA Any Test - runs one harmless bait test on this PC and shows how ABA
+// marked the alert. Win32 GUI, no dependencies beyond the C++ standard library
+// and Windows.
+//
+// It does the same thing as `aba test`, without calling the aba command:
+//   1. Picks a planted bait from state.json (status ok, file with audit on).
+//   2. Copies itself to Temp as "aba-external test <random numbers>.exe".
+//   3. Starts that copy with --aba-external-reader: it waits 2 s, reads the
+//      bait, then stays alive so ABA can still read its start time.
+//   4. Writes pending-test.json for that copy (PID, exact process start
+//      FILETIME, the bait path, and the start time).
+//   5. Waits for the read, then finds the alert for that PID and shows
+//      whether ABA marked it as a test (`"test": true`).
+
+#define UNICODE
+#define _UNICODE
+#define _WIN32_WINNT 0x0A00
+#define WINVER 0x0A00
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+
+#include <windows.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <objbase.h>
+#include <commctrl.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "json.hpp"
+
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+
+// ---------------------------------------------------------------- helpers
+
+static std::wstring u8to16(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+static std::string u16to8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+static bool readFileBytes(const std::wstring& path, std::string& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz)) {
+        CloseHandle(h);
+        return false;
+    }
+    out.clear();
+    if (sz.QuadPart > 0) {
+        if (sz.QuadPart > 64LL * 1024 * 1024) {
+            CloseHandle(h);
+            return false;
+        }
+        out.resize((size_t)sz.QuadPart);
+        DWORD got = 0;
+        if (!ReadFile(h, &out[0], (DWORD)out.size(), &got, nullptr)) {
+            CloseHandle(h);
+            out.clear();
+            return false;
+        }
+        out.resize(got);
+    }
+    CloseHandle(h);
+    return true;
+}
+
+static bool writeFileBytes(const std::wstring& path, const std::string& data) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD put = 0;
+    BOOL ok = data.empty() ? TRUE : WriteFile(h, data.data(), (DWORD)data.size(), &put, nullptr);
+    if (!CloseHandle(h)) ok = FALSE;
+    return ok && put == (DWORD)data.size();
+}
+
+static bool deleteFile(const std::wstring& path) {
+    return DeleteFileW(path.c_str()) != FALSE;
+}
+
+static std::wstring programDataDir() {
+    std::wstring dir;
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &p)) && p) {
+        dir = p;
+        CoTaskMemFree(p);
+    }
+    if (dir.empty()) {
+        wchar_t buf[MAX_PATH];
+        DWORD n = GetEnvironmentVariableW(L"ProgramData", buf, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) dir.assign(buf, n);
+    }
+    if (dir.empty()) dir = L"C:\\ProgramData";
+    return dir + L"\\FileAccessMonitor";
+}
+
+static std::wstring tempDir() {
+    wchar_t buf[MAX_PATH + 2];
+    DWORD n = GetTempPathW(MAX_PATH + 1, buf);
+    if (n == 0 || n > MAX_PATH) return L".\\";
+    return std::wstring(buf, n);
+}
+
+static std::string lowerAscii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    return s;
+}
+
+static bool samePath(const std::string& a, const std::string& b) {
+    return lowerAscii(a) == lowerAscii(b);
+}
+
+static unsigned long long fileTimeToU64(const FILETIME& ft) {
+    return ((unsigned long long)ft.dwHighDateTime << 32) | (unsigned long long)ft.dwLowDateTime;
+}
+
+static FILETIME u64ToFileTime(unsigned long long v) {
+    FILETIME ft{};
+    ft.dwLowDateTime = (DWORD)(v & 0xFFFFFFFFULL);
+    ft.dwHighDateTime = (DWORD)(v >> 32);
+    return ft;
+}
+
+static std::string fileTimeToIso(const FILETIME& ft) {
+    SYSTEMTIME st{};
+    FileTimeToSystemTime(&ft, &st);
+    unsigned long long frac = fileTimeToU64(ft) % 10000000ULL;
+    char buf[80];
+    snprintf(buf, sizeof buf, "%04u-%02u-%02uT%02u:%02u:%02u.%07lluZ",
+             (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+             (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond, frac);
+    return std::string(buf);
+}
+
+static std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof buf, "\\u%04x", (unsigned)c);
+                    out += buf;
+                } else {
+                    out += (char)c;
+                }
+        }
+    }
+    return out;
+}
+
+static std::wstring selfExePath() {
+    wchar_t buf[MAX_PATH * 4];
+    DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof buf / sizeof buf[0]));
+    if (n == 0 || n >= sizeof buf / sizeof buf[0]) return std::wstring();
+    return std::wstring(buf, n);
+}
+
+// 16 random decimal digits from a new GUID.
+static std::wstring randomNumbers() {
+    GUID guid{};
+    if (FAILED(CoCreateGuid(&guid))) {
+        LARGE_INTEGER q{};
+        QueryPerformanceCounter(&q);
+        return std::to_wstring((unsigned long long)(q.QuadPart ^ GetTickCount64()));
+    }
+    std::wstring out;
+    for (int i = 0; i < 16; ++i) {
+        unsigned byte = guid.Data4[i % 8];
+        unsigned word = (guid.Data1 >> ((i % 4) * 8)) & 0xFF;
+        out += (wchar_t)(L'0' + (byte ^ word ^ (unsigned)(i * 3)) % 10);
+    }
+    return out;
+}
+
+// Reader mode of the temp copy: wait, read the bait, stay alive.
+static int runReader(const std::wstring& target) {
+    Sleep(2000);
+    HANDLE h = CreateFileW(target.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        char buf[512];
+        DWORD got = 0;
+        ReadFile(h, buf, sizeof buf, &got, nullptr);
+        CloseHandle(h);
+    }
+    Sleep(60000);
+    return 0;
+}
+
+static std::string jstr(const mini_json::Value* o, const char* key) {
+    if (!o) return std::string();
+    const mini_json::Value* v = o->find(key);
+    return v && v->type == mini_json::Value::Type::String ? v->string : std::string();
+}
+
+static long long jint(const mini_json::Value* o, const char* key, long long def = 0) {
+    if (!o) return def;
+    const mini_json::Value* v = o->find(key);
+    return v && v->type == mini_json::Value::Type::Number ? v->asInt(def) : def;
+}
+
+static bool jbool(const mini_json::Value* o, const char* key, bool def = false) {
+    if (!o) return def;
+    const mini_json::Value* v = o->find(key);
+    return v && v->type == mini_json::Value::Type::Bool ? v->boolean : def;
+}
+
+static void addLine(std::string& log, const std::string& s) {
+    log += s;
+    log += "\r\n";
+}
+
+// ---------------------------------------------------------------- test worker
+
+struct TestResult {
+    bool passed = false;
+    std::string log;
+};
+
+struct AlertFile {
+    std::wstring path;
+    FILETIME mtime{};
+};
+
+static std::vector<AlertFile> listAlerts(const std::wstring& dir) {
+    std::vector<AlertFile> out;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*.json").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        AlertFile a;
+        a.path = dir + L"\\" + fd.cFileName;
+        a.mtime = fd.ftLastWriteTime;
+        out.push_back(a);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(out.begin(), out.end(), [](const AlertFile& a, const AlertFile& b) {
+        return CompareFileTime(&a.mtime, &b.mtime) > 0;
+    });
+    return out;
+}
+
+// Picks a bait the same way aba test does: status ok, a file with the audit
+// rule on it, preferring the password baits.
+static bool pickBait(const mini_json::Value& state, std::string& target, std::string& why) {
+    const mini_json::Value* baits = state.find("baits");
+    if (!baits || baits->type != mini_json::Value::Type::Object) {
+        why = "state.json has no baits list";
+        return false;
+    }
+    int best = -1;
+    for (const auto& kv : baits->object) {
+        const mini_json::Value& b = kv.second;
+        if (b.type != mini_json::Value::Type::Object) continue;
+        std::string status = jstr(&b, "status");
+        if (!status.empty() && status != "ok") continue;
+        std::string id = jstr(&b, "id");
+        if (id.empty()) id = kv.first;
+        int points = 0;
+        if (id == "desktop-passwords") points += 3;
+        else if (id == "documents-passwords") points += 2;
+        else if (id == "home-passwords") points += 1;
+        const mini_json::Value* files = b.find("files");
+        if (!files || files->type != mini_json::Value::Type::Array) continue;
+        for (const auto& f : files->array) {
+            if (f.type != mini_json::Value::Type::Object) continue;
+            bool audit = jbool(&f, "audit", false);
+            std::string path = jstr(&f, "path");
+            if (audit && !path.empty() && points > best) {
+                target = path;
+                best = points;
+            }
+        }
+    }
+    if (target.empty()) {
+        why = "no active bait with audit on was found";
+        return false;
+    }
+    return true;
+}
+
+static TestResult runTest() {
+    TestResult res;
+    std::string& log = res.log;
+    res.passed = false;
+
+    std::wstring dataDir = programDataDir();
+    addLine(log, "Data folder: " + u16to8(dataDir));
+
+    std::string stateText;
+    if (!readFileBytes(dataDir + L"\\state.json", stateText)) {
+        addLine(log, "FAIL: cannot open state.json. Is ABA installed?");
+        return res;
+    }
+    mini_json::Value state;
+    std::string jerr;
+    if (!mini_json::parse(stateText, state, &jerr)) {
+        addLine(log, "FAIL: state.json did not parse: " + jerr);
+        return res;
+    }
+
+    std::string target, why;
+    if (!pickBait(state, target, why)) {
+        addLine(log, "FAIL: " + why + ".");
+        return res;
+    }
+    addLine(log, "Bait selected: " + target);
+
+    // Copy this program to Temp as "aba-external test <numbers>.exe" and run
+    // that copy as the reader. It waits 2 s, reads the bait, then stays alive
+    // so ABA can still read its start time when it handles the read.
+    std::wstring selfPath = selfExePath();
+    std::wstring readerPath = tempDir() + L"aba-external test " + randomNumbers() + L".exe";
+    if (selfPath.empty() || !CopyFileW(selfPath.c_str(), readerPath.c_str(), TRUE)) {
+        addLine(log, "FAIL: cannot copy this program to " + u16to8(tempDir()));
+        return res;
+    }
+
+    std::wstring cmdline = L"\"" + readerPath + L"\" --aba-external-reader \"" + u8to16(target) + L"\"";
+    std::vector<wchar_t> mutableCmd(cmdline.begin(), cmdline.end());
+    mutableCmd.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(readerPath.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        addLine(log, "FAIL: could not start the test copy (error " + std::to_string(GetLastError()) + ")");
+        deleteFile(readerPath);
+        return res;
+    }
+
+    auto finish = [&]() {
+        TerminateProcess(pi.hProcess, 0);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        deleteFile(readerPath);
+    };
+
+    addLine(log, "Reader: " + u16to8(readerPath) + ", pid " + std::to_string((unsigned long)pi.dwProcessId));
+
+    // Exact process start FILETIME (same value ABA reads with GetProcessTimes).
+    Sleep(300);
+    FILETIME creation{}, exitTime{}, kernelTime{}, userTime{};
+    unsigned long long created = 0;
+    if (GetProcessTimes(pi.hProcess, &creation, &exitTime, &kernelTime, &userTime)) {
+        created = fileTimeToU64(creation);
+    }
+    if (created == 0) {
+        addLine(log, "FAIL: could not read the start time of the test copy");
+        finish();
+        return res;
+    }
+
+    FILETIME nowFt{};
+    GetSystemTimePreciseAsFileTime(&nowFt);
+    std::string sinceIso = fileTimeToIso(u64ToFileTime(fileTimeToU64(nowFt) - 10000000ULL));
+
+    char pidChars[32];
+    snprintf(pidChars, sizeof pidChars, "%lu", (unsigned long)pi.dwProcessId);
+    std::string record = "{\"pid\":" + std::string(pidChars) +
+                         ",\"nonce\":\"" + pidChars +
+                         "\",\"since\":\"" + sinceIso +
+                         "\",\"created\":" + std::to_string(created) +
+                         ",\"target\":\"" + jsonEscape(target) + "\"}";
+
+    std::wstring testFile = dataDir + L"\\pending-test.json";
+    if (!writeFileBytes(testFile, record)) {
+        addLine(log, "FAIL: cannot write pending-test.json (run this program as administrator)");
+        finish();
+        return res;
+    }
+    addLine(log, "Record: " + record);
+
+    // Wait for the read (~3 s) and for ABA to handle it, up to 15 s.
+    std::wstring alertsDir = dataDir + L"\\alerts";
+    bool found = false;
+    bool alertTest = false;
+    std::string title, image, cmdLine, alertPath, alertTime, baitTime, baitAccess;
+    long long alertPid = 0, alertCreated = 0;
+    bool alertExited = false;
+
+    for (int attempt = 0; attempt < 30 && !found; ++attempt) {
+        Sleep(500);
+        std::vector<AlertFile> files = listAlerts(alertsDir);
+        size_t checked = 0;
+        for (const AlertFile& f : files) {
+            if (++checked > 40) break;
+            std::string text;
+            if (!readFileBytes(f.path, text)) continue;
+            mini_json::Value a;
+            if (!mini_json::parse(text, a, nullptr)) continue;
+            const mini_json::Value* proc = a.find("process");
+            if (!proc || proc->type != mini_json::Value::Type::Object) continue;
+            long long pid = jint(proc, "pid", 0);
+            if (pid != (long long)pi.dwProcessId) continue;
+
+            found = true;
+            alertPid = pid;
+            alertCreated = jint(proc, "createTime", 0);
+            alertExited = jbool(proc, "exited", false);
+            image = jstr(proc, "image");
+            cmdLine = jstr(proc, "commandLine");
+            title = jstr(&a, "title");
+            alertTest = jbool(&a, "test", false);
+            alertTime = jstr(&a, "time");
+            const mini_json::Value* baits = a.find("baits");
+            if (baits && baits->type == mini_json::Value::Type::Array && baits->size() > 0) {
+                const mini_json::Value* hit = baits->at(0);
+                alertPath = jstr(hit, "path");
+                baitTime = jstr(hit, "time");
+                baitAccess = jstr(hit, "access");
+            }
+            break;
+        }
+    }
+
+    if (!found) {
+        addLine(log, "FAIL: no alert was found for pid " + std::string(pidChars) + ".");
+        addLine(log, "Check that the ABA service is running and the bait is still planted.");
+    } else {
+        bool pidOk = alertPid == (long long)pi.dwProcessId;
+        bool createdOk = (unsigned long long)alertCreated == created;
+        bool pathOk = samePath(alertPath, target);
+        addLine(log, "title   : " + title);
+        addLine(log, "test    : " + std::string(alertTest ? "true" : "false"));
+        addLine(log, std::string("pid     : alert=") + pidChars + " record=" + pidChars +
+                         " match=" + (pidOk ? "yes" : "no"));
+        addLine(log, std::string("created : alert=") + std::to_string(alertCreated) +
+                         " record=" + std::to_string(created) +
+                         " match=" + (createdOk ? "yes" : "no"));
+        addLine(log, "path    : alert=" + alertPath);
+        addLine(log, "          record=" + target + " match=" + (pathOk ? "yes" : "no"));
+        addLine(log, "time    : bait=" + baitTime + " | since=" + sinceIso + " | alert=" + alertTime);
+        addLine(log, "process : image=" + image + " exited=" + (alertExited ? "true" : "false") +
+                         " access=" + baitAccess);
+        if (!cmdLine.empty()) addLine(log, "command : " + cmdLine);
+
+        if (alertTest) {
+            res.passed = true;
+            addLine(log, "PASS: ABA marked the alert as a test.");
+        } else {
+            addLine(log, "FAIL: ABA marked the alert as an ordinary alert.");
+        }
+    }
+
+    // Remove our own leftover record, if the service did not.
+    std::string leftText;
+    if (readFileBytes(testFile, leftText)) {
+        mini_json::Value left;
+        if (mini_json::parse(leftText, left, nullptr) &&
+            jint(&left, "pid", -1) == (long long)pi.dwProcessId &&
+            jint(&left, "created", -1) == (long long)created) {
+            deleteFile(testFile);
+        }
+    }
+
+    finish();
+    return res;
+}
+
+// ---------------------------------------------------------------- GUI
+
+static const UINT WM_APP_DONE = WM_APP + 1;
+static const int IDC_RUN = 101;
+static const int IDC_COPY = 102;
+static const int IDC_STATUS = 103;
+static const int IDC_LOG = 104;
+static const int IDC_TITLE = 105;
+static const int IDC_SUB = 106;
+
+struct UI {
+    HWND hwnd = nullptr;
+    HWND title = nullptr;
+    HWND sub = nullptr;
+    HWND status = nullptr;
+    HWND log = nullptr;
+    HWND runBtn = nullptr;
+    HWND copyBtn = nullptr;
+    HFONT fTitle = nullptr;
+    HFONT fSub = nullptr;
+    HFONT fStatus = nullptr;
+    HFONT fLog = nullptr;
+    HBRUSH accent = nullptr;
+    COLORREF statusColor = RGB(72, 72, 72);
+    double scale = 1.0;
+    bool running = false;
+    std::thread worker;
+};
+
+static UI g;
+
+static HFONT makeFont(int pt, int weight, const wchar_t* face, int dpi) {
+    return CreateFontW(-MulDiv(pt, dpi, 72), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+}
+
+static void setStatus(const wchar_t* text, COLORREF color) {
+    g.statusColor = color;
+    SetWindowTextW(g.status, text);
+    InvalidateRect(g.status, nullptr, TRUE);
+}
+
+static void layoutControls() {
+    if (!g.hwnd || !g.log) return;
+    RECT rc{};
+    GetClientRect(g.hwnd, &rc);
+    int W = rc.right, H = rc.bottom;
+    auto S = [](int v) -> int { return (int)(v * g.scale + 0.5); };
+
+    int m = S(24);
+    MoveWindow(g.title, m, S(16), W - 2 * m, S(38), TRUE);
+    MoveWindow(g.sub, m, S(56), W - 2 * m, S(22), TRUE);
+    MoveWindow(g.status, m, S(90), W - 2 * m, S(30), TRUE);
+
+    int bh = S(34), bw = S(118), cw = S(104);
+    int btnY = H - m - bh;
+    int logTop = S(130);
+    int logH = (btnY - S(14)) - logTop;
+    if (logH < S(80)) logH = S(80);
+    MoveWindow(g.log, m, logTop, W - 2 * m, logH, TRUE);
+
+    int runX = W - m - bw;
+    MoveWindow(g.runBtn, runX, btnY, bw, bh, TRUE);
+    MoveWindow(g.copyBtn, runX - S(10) - cw, btnY, cw, bh, TRUE);
+}
+
+static void copyLogToClipboard() {
+    int len = GetWindowTextLengthW(g.log);
+    if (len <= 0) return;
+    std::wstring text((size_t)len + 1, L'\0');
+    GetWindowTextW(g.log, &text[0], len + 1);
+    text.resize((size_t)len);
+    if (!OpenClipboard(g.hwnd)) return;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem) {
+        void* p = GlobalLock(mem);
+        if (p) {
+            memcpy(p, text.c_str(), bytes);
+            GlobalUnlock(mem);
+            SetClipboardData(CF_UNICODETEXT, mem);
+        } else {
+            GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+}
+
+static void startTest() {
+    if (g.running) return;
+    g.running = true;
+    EnableWindow(g.runBtn, FALSE);
+    EnableWindow(g.copyBtn, FALSE);
+    setStatus(L"Running...", RGB(176, 120, 0));
+    SetWindowTextW(g.log, L"Preparing the test...\r\n");
+    if (g.worker.joinable()) g.worker.join();
+    HWND hwnd = g.hwnd;
+    g.worker = std::thread([hwnd]() {
+        TestResult* r = new TestResult(runTest());
+        PostMessageW(hwnd, WM_APP_DONE, r->passed ? 1 : 0, (LPARAM)r);
+    });
+}
+
+static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            g.hwnd = hwnd;
+            HDC screen = GetDC(hwnd);
+            int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 96;
+            if (screen) ReleaseDC(hwnd, screen);
+            if (dpi <= 0) dpi = 96;
+            g.scale = dpi / 96.0;
+
+            g.fTitle = makeFont(19, 600, L"Segoe UI", dpi);
+            g.fSub = makeFont(10, FW_NORMAL, L"Segoe UI", dpi);
+            g.fStatus = makeFont(13, 600, L"Segoe UI", dpi);
+            g.fLog = makeFont(10, FW_NORMAL, L"Consolas", dpi);
+            g.accent = CreateSolidBrush(RGB(43, 107, 228));
+
+            HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+            g.title = CreateWindowExW(0, L"STATIC", L"ABA Any Test",
+                                      WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
+                                      hwnd, (HMENU)(INT_PTR)IDC_TITLE, inst, nullptr);
+            g.sub = CreateWindowExW(0, L"STATIC",
+                                    L"Runs one harmless bait test, then checks how ABA marked the alert.",
+                                    WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
+                                    hwnd, (HMENU)(INT_PTR)IDC_SUB, inst, nullptr);
+            g.status = CreateWindowExW(0, L"STATIC", L"Ready. Click Run test to start.",
+                                       WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
+                                       hwnd, (HMENU)(INT_PTR)IDC_STATUS, inst, nullptr);
+            g.log = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
+                                        ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL,
+                                    0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_LOG, inst, nullptr);
+            g.runBtn = CreateWindowExW(0, L"BUTTON", L"Run test",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                       0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_RUN, inst, nullptr);
+            g.copyBtn = CreateWindowExW(0, L"BUTTON", L"Copy log",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_COPY, inst, nullptr);
+
+            SendMessageW(g.title, WM_SETFONT, (WPARAM)g.fTitle, TRUE);
+            SendMessageW(g.sub, WM_SETFONT, (WPARAM)g.fSub, TRUE);
+            SendMessageW(g.status, WM_SETFONT, (WPARAM)g.fStatus, TRUE);
+            SendMessageW(g.log, WM_SETFONT, (WPARAM)g.fLog, TRUE);
+            SendMessageW(g.runBtn, WM_SETFONT, (WPARAM)g.fSub, TRUE);
+            SendMessageW(g.copyBtn, WM_SETFONT, (WPARAM)g.fSub, TRUE);
+
+            layoutControls();
+            return 0;
+        }
+        case WM_SIZE:
+            layoutControls();
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            int barH = (int)(4 * g.scale + 0.5);
+            if (barH < 3) barH = 3;
+            RECT bar{0, 0, rc.right, barH};
+            FillRect(dc, &bar, g.accent);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = (HDC)wParam;
+            HWND c = (HWND)lParam;
+            SetBkMode(dc, TRANSPARENT);
+            if (c == g.status) SetTextColor(dc, g.statusColor);
+            else if (c == g.title) SetTextColor(dc, RGB(24, 24, 24));
+            else SetTextColor(dc, RGB(96, 96, 96));
+            return (LRESULT)(INT_PTR)GetSysColorBrush(COLOR_WINDOW);
+        }
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            if (id == IDC_RUN && HIWORD(wParam) == BN_CLICKED) {
+                startTest();
+            } else if (id == IDC_COPY && HIWORD(wParam) == BN_CLICKED) {
+                copyLogToClipboard();
+            }
+            return 0;
+        }
+        case WM_APP_DONE: {
+            std::unique_ptr<TestResult> r((TestResult*)lParam);
+            g.running = false;
+            EnableWindow(g.runBtn, TRUE);
+            EnableWindow(g.copyBtn, TRUE);
+            if (r) {
+                SetWindowTextW(g.log, u8to16(r->log).c_str());
+                if (r->passed) {
+                    setStatus(L"PASS - ABA marked the alert as a test.", RGB(22, 130, 60));
+                } else {
+                    setStatus(L"FAIL - ABA did not mark the alert as a test.", RGB(190, 40, 40));
+                }
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            if (g.worker.joinable()) g.worker.detach();
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
+    // Reader mode: a temp copy of this program started by the GUI.
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        bool reader = argc >= 3 && wcscmp(argv[1], L"--aba-external-reader") == 0;
+        std::wstring target = reader ? std::wstring(argv[2]) : std::wstring();
+        LocalFree(argv);
+        if (reader) return runReader(target);
+    }
+
+    SetProcessDPIAware();
+
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof icc;
+    icc.dwICC = ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = wndProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"AbaAnyTestWindow";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(static_cast<ULONG_PTR>(COLOR_WINDOW + 1));
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    if (!RegisterClassW(&wc)) return 1;
+
+    HDC screen = GetDC(nullptr);
+    int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 96;
+    if (screen) ReleaseDC(nullptr, screen);
+    if (dpi <= 0) dpi = 96;
+    double s = dpi / 96.0;
+
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT rc{0, 0, (LONG)(740 * s + 0.5), (LONG)(520 * s + 0.5)};
+    AdjustWindowRectEx(&rc, style, FALSE, 0);
+
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    int x = work.left + ((work.right - work.left) - w) / 2;
+    int y = work.top + ((work.bottom - work.top) - h) / 2;
+    if (x < work.left) x = work.left;
+    if (y < work.top) y = work.top;
+
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"ABA Any Test", style,
+                                x, y, w, h, nullptr, nullptr, inst, nullptr);
+    if (!hwnd) return 1;
+
+    ShowWindow(hwnd, showCmd ? showCmd : SW_SHOWNORMAL);
+    UpdateWindow(hwnd);
+    SetFocus(GetDlgItem(hwnd, IDC_RUN));
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
