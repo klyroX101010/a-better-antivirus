@@ -43,7 +43,6 @@
 
 #include "json.hpp"
 
-#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -289,15 +288,21 @@ static std::vector<AlertFile> listAlerts(const std::wstring& dir) {
     return out;
 }
 
-// Picks a bait the same way aba test does: status ok, a file with the audit
-// rule on it, preferring the password baits.
-static bool pickBait(const mini_json::Value& state, std::string& target, std::string& why) {
+struct BaitChoice {
+    int points = 0;
+    std::string id;
+    std::string path;
+};
+
+// Lists every bait `aba test` could use: status ok, a file with the audit rule
+// on it. The best one (password baits first) is first in the list.
+static bool collectBaits(const mini_json::Value& state, std::vector<BaitChoice>& out, std::string& why) {
+    out.clear();
     const mini_json::Value* baits = state.find("baits");
     if (!baits || baits->type != mini_json::Value::Type::Object) {
         why = "state.json has no baits list";
         return false;
     }
-    int best = -1;
     for (const auto& kv : baits->object) {
         const mini_json::Value& b = kv.second;
         if (b.type != mini_json::Value::Type::Object) continue;
@@ -315,20 +320,28 @@ static bool pickBait(const mini_json::Value& state, std::string& target, std::st
             if (f.type != mini_json::Value::Type::Object) continue;
             bool audit = jbool(&f, "audit", false);
             std::string path = jstr(&f, "path");
-            if (audit && !path.empty() && points > best) {
-                target = path;
-                best = points;
+            if (audit && !path.empty()) {
+                BaitChoice c;
+                c.points = points;
+                c.id = id;
+                c.path = path;
+                out.push_back(c);
             }
         }
     }
-    if (target.empty()) {
+    std::stable_sort(out.begin(), out.end(), [](const BaitChoice& a, const BaitChoice& b) {
+        if (a.points != b.points) return a.points > b.points;
+        if (a.id != b.id) return a.id < b.id;
+        return a.path < b.path;
+    });
+    if (out.empty()) {
         why = "no active bait with audit on was found";
         return false;
     }
     return true;
 }
 
-static TestResult runTest() {
+static TestResult runTest(const std::string& chosenTarget) {
     TestResult res;
     std::string& log = res.log;
     res.passed = false;
@@ -338,7 +351,8 @@ static TestResult runTest() {
 
     std::string stateText;
     if (!readFileBytes(dataDir + L"\\state.json", stateText)) {
-        addLine(log, "FAIL: cannot open state.json. Is ABA installed?");
+        addLine(log, "FAIL: cannot open state.json (error " + std::to_string(GetLastError()) + ").");
+        addLine(log, "Is ABA installed and running? This app must run as administrator.");
         return res;
     }
     mini_json::Value state;
@@ -348,10 +362,14 @@ static TestResult runTest() {
         return res;
     }
 
-    std::string target, why;
-    if (!pickBait(state, target, why)) {
-        addLine(log, "FAIL: " + why + ".");
-        return res;
+    std::string target = chosenTarget, why;
+    if (target.empty()) {
+        std::vector<BaitChoice> list;
+        if (!collectBaits(state, list, why)) {
+            addLine(log, "FAIL: " + why + ".");
+            return res;
+        }
+        target = list[0].path;
     }
     addLine(log, "Bait selected: " + target);
 
@@ -517,11 +535,21 @@ static const int IDC_STATUS = 103;
 static const int IDC_LOG = 104;
 static const int IDC_TITLE = 105;
 static const int IDC_SUB = 106;
+static const int IDC_LABEL = 107;
+static const int IDC_COMBO = 108;
+
+struct BaitItem {
+    std::string text;
+    std::string path;
+};
 
 struct UI {
     HWND hwnd = nullptr;
     HWND title = nullptr;
     HWND sub = nullptr;
+    HWND label = nullptr;
+    HWND combo = nullptr;
+    std::vector<BaitItem> choices;
     HWND status = nullptr;
     HWND log = nullptr;
     HWND runBtn = nullptr;
@@ -561,11 +589,16 @@ static void layoutControls() {
     int m = S(24);
     MoveWindow(g.title, m, S(16), W - 2 * m, S(38), TRUE);
     MoveWindow(g.sub, m, S(56), W - 2 * m, S(22), TRUE);
-    MoveWindow(g.status, m, S(90), W - 2 * m, S(30), TRUE);
+
+    int labelW = S(96);
+    MoveWindow(g.label, m, S(94), labelW, S(20), TRUE);
+    MoveWindow(g.combo, m + labelW, S(90), W - 2 * m - labelW, S(260), TRUE);
+
+    MoveWindow(g.status, m, S(136), W - 2 * m, S(30), TRUE);
 
     int bh = S(34), bw = S(118), cw = S(104);
     int btnY = H - m - bh;
-    int logTop = S(130);
+    int logTop = S(176);
     int logH = (btnY - S(14)) - logTop;
     if (logH < S(80)) logH = S(80);
     MoveWindow(g.log, m, logTop, W - 2 * m, logH, TRUE);
@@ -598,17 +631,65 @@ static void copyLogToClipboard() {
     CloseClipboard();
 }
 
+// Fills the bait list from state.json. Keeps the current choice if it is
+// still there; otherwise selects the best one (the same pick `aba test`
+// would make).
+static void refreshBaits() {
+    if (!g.combo) return;
+    std::string keepPath;
+    int cur = (int)SendMessageW(g.combo, CB_GETCURSEL, 0, 0);
+    if (cur >= 0 && cur < (int)g.choices.size()) keepPath = g.choices[cur].path;
+
+    g.choices.clear();
+    SendMessageW(g.combo, CB_RESETCONTENT, 0, 0);
+
+    std::string stateText;
+    if (readFileBytes(programDataDir() + L"\\state.json", stateText)) {
+        mini_json::Value state;
+        if (mini_json::parse(stateText, state, nullptr)) {
+            std::vector<BaitChoice> list;
+            std::string why;
+            if (collectBaits(state, list, why)) {
+                for (const BaitChoice& b : list) {
+                    BaitItem item;
+                    item.path = b.path;
+                    item.text = b.id + "  |  " + b.path;
+                    g.choices.push_back(item);
+                }
+            }
+        }
+    }
+
+    int select = 0;
+    for (size_t i = 0; i < g.choices.size(); ++i) {
+        std::wstring item = u8to16(g.choices[i].text);
+        SendMessageW(g.combo, CB_ADDSTRING, 0, (LPARAM)item.c_str());
+        if (!keepPath.empty() && samePath(g.choices[i].path, keepPath)) select = (int)i;
+    }
+    if (!g.choices.empty()) {
+        SendMessageW(g.combo, CB_SETCURSEL, (WPARAM)select, 0);
+        EnableWindow(g.combo, TRUE);
+    } else {
+        EnableWindow(g.combo, FALSE);
+    }
+}
+
 static void startTest() {
     if (g.running) return;
+    std::string target;
+    int sel = (int)SendMessageW(g.combo, CB_GETCURSEL, 0, 0);
+    if (sel >= 0 && sel < (int)g.choices.size()) target = g.choices[sel].path;
+
     g.running = true;
     EnableWindow(g.runBtn, FALSE);
     EnableWindow(g.copyBtn, FALSE);
+    EnableWindow(g.combo, FALSE);
     setStatus(L"Running...", RGB(176, 120, 0));
     SetWindowTextW(g.log, L"Preparing the test...\r\n");
     if (g.worker.joinable()) g.worker.join();
     HWND hwnd = g.hwnd;
-    g.worker = std::thread([hwnd]() {
-        TestResult* r = new TestResult(runTest());
+    g.worker = std::thread([hwnd, target]() {
+        TestResult* r = new TestResult(runTest(target));
         PostMessageW(hwnd, WM_APP_DONE, r->passed ? 1 : 0, (LPARAM)r);
     });
 }
@@ -637,6 +718,12 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                     L"Runs one harmless bait test, then checks how ABA marked the alert.",
                                     WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
                                     hwnd, (HMENU)(INT_PTR)IDC_SUB, inst, nullptr);
+            g.label = CreateWindowExW(0, L"STATIC", L"Test to run:",
+                                      WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
+                                      hwnd, (HMENU)(INT_PTR)IDC_LABEL, inst, nullptr);
+            g.combo = CreateWindowExW(0, L"COMBOBOX", L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
+                                      0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_COMBO, inst, nullptr);
             g.status = CreateWindowExW(0, L"STATIC", L"Ready. Click Run test to start.",
                                        WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
                                        hwnd, (HMENU)(INT_PTR)IDC_STATUS, inst, nullptr);
@@ -653,12 +740,16 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
             SendMessageW(g.title, WM_SETFONT, (WPARAM)g.fTitle, TRUE);
             SendMessageW(g.sub, WM_SETFONT, (WPARAM)g.fSub, TRUE);
+            SendMessageW(g.label, WM_SETFONT, (WPARAM)g.fSub, TRUE);
+            SendMessageW(g.combo, WM_SETFONT, (WPARAM)g.fSub, TRUE);
+            SendMessageW(g.combo, CB_SETDROPPEDWIDTH, (WPARAM)(int)(700 * g.scale + 0.5), 0);
             SendMessageW(g.status, WM_SETFONT, (WPARAM)g.fStatus, TRUE);
             SendMessageW(g.log, WM_SETFONT, (WPARAM)g.fLog, TRUE);
             SendMessageW(g.runBtn, WM_SETFONT, (WPARAM)g.fSub, TRUE);
             SendMessageW(g.copyBtn, WM_SETFONT, (WPARAM)g.fSub, TRUE);
 
             layoutControls();
+            refreshBaits();
             return 0;
         }
         case WM_SIZE:
@@ -699,6 +790,8 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g.running = false;
             EnableWindow(g.runBtn, TRUE);
             EnableWindow(g.copyBtn, TRUE);
+            refreshBaits();
+            if (g.choices.empty()) EnableWindow(g.combo, FALSE);
             if (r) {
                 SetWindowTextW(g.log, u8to16(r->log).c_str());
                 if (r->passed) {
@@ -754,7 +847,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
     double s = dpi / 96.0;
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{0, 0, (LONG)(740 * s + 0.5), (LONG)(520 * s + 0.5)};
+    RECT rc{0, 0, (LONG)(740 * s + 0.5), (LONG)(560 * s + 0.5)};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     RECT work{};
