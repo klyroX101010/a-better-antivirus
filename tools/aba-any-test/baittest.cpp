@@ -12,8 +12,12 @@
 //   5. Waits for the read, then finds the alert for that PID and shows
 //      whether ABA marked it as a test (`"test": true`).
 
+#ifndef UNICODE
 #define UNICODE
+#endif
+#ifndef _UNICODE
 #define _UNICODE
+#endif
 #define _WIN32_WINNT 0x0A00
 #define WINVER 0x0A00
 #ifndef NOMINMAX
@@ -40,6 +44,12 @@
 #include "json.hpp"
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 // ---------------------------------------------------------------- helpers
 
