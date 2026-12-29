@@ -783,6 +783,29 @@ static void copyLogToClipboard() {
     CloseClipboard();
 }
 
+// Checks that this user can read state.json and write in the data folder.
+// Returns false with a short message when access is missing.
+static bool checkDataAccess(const std::wstring& dataDir, std::wstring& why) {
+    std::wstring statePath = dataDir + L"\\state.json";
+    HANDLE rh = CreateFileW(statePath.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (rh == INVALID_HANDLE_VALUE) {
+        why = L"This app needs access to the FileAccessMonitor folder to run. Run it as administrator, or give your user access to that folder.";
+        return false;
+    }
+    CloseHandle(rh);
+    std::wstring probe = dataDir + L"\\aba-any-test-probe.tmp";
+    HANDLE ph = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (ph == INVALID_HANDLE_VALUE) {
+        why = L"This app needs access to the FileAccessMonitor folder to run. Run it as administrator, or give your user access to that folder.";
+        return false;
+    }
+    CloseHandle(ph);
+    return true;
+}
+
 // Fills the bait list from state.json. Keeps the current choice if it is
 // still there; otherwise selects the best one (the same pick `aba test`
 // would make).
@@ -795,8 +818,20 @@ static void refreshBaits() {
     g.choices.clear();
     SendMessageW(g.combo, CB_RESETCONTENT, 0, 0);
 
+    // Check folder access first, before looking for baits.
+    std::wstring dataDir = programDataDir();
+    std::wstring accessWhy;
+    if (!checkDataAccess(dataDir, accessWhy)) {
+        if (g.runBtn) EnableWindow(g.runBtn, FALSE);
+        EnableWindow(g.combo, FALSE);
+        setStatus(accessWhy.c_str(), STATUS_FAIL);
+        InvalidateRect(g.combo, nullptr, TRUE);
+        return;
+    }
+
     std::string stateText;
-    if (readFileBytes(programDataDir() + L"\\state.json", stateText)) {
+    bool stateOk = readFileBytes(dataDir + L"\\state.json", stateText);
+    if (stateOk) {
         mini_json::Value state;
         if (mini_json::parse(stateText, state, nullptr)) {
             std::vector<BaitChoice> list;
@@ -821,12 +856,18 @@ static void refreshBaits() {
     if (!g.choices.empty()) {
         SendMessageW(g.combo, CB_SETCURSEL, (WPARAM)select, 0);
         EnableWindow(g.combo, TRUE);
+        if (g.runBtn) EnableWindow(g.runBtn, TRUE);
         if (g.statusKind == STATUS_FAIL) {
             setStatus(L"Ready. Pick a bait, then click Run test.", STATUS_IDLE);
         }
     } else {
         EnableWindow(g.combo, FALSE);
-        setStatus(L"No active bait found. Check that ABA is installed and running.", STATUS_FAIL);
+        if (g.runBtn) EnableWindow(g.runBtn, FALSE);
+        if (!stateOk) {
+            setStatus(L"This app needs access to the FileAccessMonitor folder to run. Run it as administrator, or give your user access to that folder.", STATUS_FAIL);
+        } else {
+            setStatus(L"No active bait found. Check that ABA is installed and running.", STATUS_FAIL);
+        }
     }
     InvalidateRect(g.combo, nullptr, TRUE);
 }
