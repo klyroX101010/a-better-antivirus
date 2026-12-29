@@ -30,6 +30,8 @@
 #include <shellapi.h>
 #include <objbase.h>
 #include <commctrl.h>
+#include <dwmapi.h>
+#include <uxtheme.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -49,6 +51,8 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "uxtheme.lib")
 
 // ---------------------------------------------------------------- helpers
 
@@ -533,10 +537,23 @@ static const int IDC_RUN = 101;
 static const int IDC_COPY = 102;
 static const int IDC_STATUS = 103;
 static const int IDC_LOG = 104;
-static const int IDC_TITLE = 105;
-static const int IDC_SUB = 106;
-static const int IDC_LABEL = 107;
 static const int IDC_COMBO = 108;
+
+static const int STATUS_IDLE = 0;
+static const int STATUS_RUN = 1;
+static const int STATUS_PASS = 2;
+static const int STATUS_FAIL = 3;
+
+static const COLORREF C_BG = RGB(15, 20, 27);
+static const COLORREF C_LINE = RGB(34, 44, 60);
+static const COLORREF C_TEXT = RGB(232, 238, 246);
+static const COLORREF C_MUTED = RGB(138, 152, 172);
+static const COLORREF C_ACCENT = RGB(59, 130, 246);
+static const COLORREF C_ACCENT_HOVER = RGB(77, 146, 255);
+static const COLORREF C_ACCENT_DOWN = RGB(37, 99, 235);
+static const COLORREF C_LOG_BG = RGB(10, 14, 20);
+static const COLORREF C_LOG_TEXT = RGB(203, 213, 225);
+static const COLORREF C_FIELD = RGB(21, 28, 38);
 
 struct BaitItem {
     std::string text;
@@ -545,21 +562,25 @@ struct BaitItem {
 
 struct UI {
     HWND hwnd = nullptr;
-    HWND title = nullptr;
-    HWND sub = nullptr;
-    HWND label = nullptr;
     HWND combo = nullptr;
     std::vector<BaitItem> choices;
-    HWND status = nullptr;
     HWND log = nullptr;
     HWND runBtn = nullptr;
     HWND copyBtn = nullptr;
     HFONT fTitle = nullptr;
     HFONT fSub = nullptr;
+    HFONT fLabel = nullptr;
     HFONT fStatus = nullptr;
     HFONT fLog = nullptr;
-    HBRUSH accent = nullptr;
-    COLORREF statusColor = RGB(72, 72, 72);
+    HFONT fBtn = nullptr;
+    HFONT fCombo = nullptr;
+    HBRUSH logBrush = nullptr;
+    int statusKind = STATUS_IDLE;
+    std::wstring statusText = L"Ready. Pick a bait, then click Run test.";
+    bool hoverRun = false;
+    bool hoverCopy = false;
+    WNDPROC runProc = nullptr;
+    WNDPROC copyProc = nullptr;
     double scale = 1.0;
     bool running = false;
     std::thread worker;
@@ -573,10 +594,10 @@ static HFONT makeFont(int pt, int weight, const wchar_t* face, int dpi) {
                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
 }
 
-static void setStatus(const wchar_t* text, COLORREF color) {
-    g.statusColor = color;
-    SetWindowTextW(g.status, text);
-    InvalidateRect(g.status, nullptr, TRUE);
+static void setStatus(const wchar_t* text, int kind) {
+    g.statusKind = kind;
+    g.statusText = text;
+    if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
 }
 
 static void layoutControls() {
@@ -587,25 +608,19 @@ static void layoutControls() {
     auto S = [](int v) -> int { return (int)(v * g.scale + 0.5); };
 
     int m = S(24);
-    MoveWindow(g.title, m, S(16), W - 2 * m, S(38), TRUE);
-    MoveWindow(g.sub, m, S(56), W - 2 * m, S(22), TRUE);
+    MoveWindow(g.combo, m, S(132), W - 2 * m, S(236), TRUE);
 
-    int labelW = S(96);
-    MoveWindow(g.label, m, S(94), labelW, S(20), TRUE);
-    MoveWindow(g.combo, m + labelW, S(90), W - 2 * m - labelW, S(260), TRUE);
-
-    MoveWindow(g.status, m, S(136), W - 2 * m, S(30), TRUE);
-
-    int bh = S(34), bw = S(118), cw = S(104);
+    int bh = S(38), bw = S(150), cw = S(118);
     int btnY = H - m - bh;
-    int logTop = S(176);
-    int logH = (btnY - S(14)) - logTop;
-    if (logH < S(80)) logH = S(80);
+    int logTop = S(236);
+    int logH = (btnY - S(16)) - logTop;
+    if (logH < S(90)) logH = S(90);
     MoveWindow(g.log, m, logTop, W - 2 * m, logH, TRUE);
 
     int runX = W - m - bw;
     MoveWindow(g.runBtn, runX, btnY, bw, bh, TRUE);
     MoveWindow(g.copyBtn, runX - S(10) - cw, btnY, cw, bh, TRUE);
+    InvalidateRect(g.hwnd, nullptr, FALSE);
 }
 
 static void copyLogToClipboard() {
@@ -669,9 +684,14 @@ static void refreshBaits() {
     if (!g.choices.empty()) {
         SendMessageW(g.combo, CB_SETCURSEL, (WPARAM)select, 0);
         EnableWindow(g.combo, TRUE);
+        if (g.statusKind == STATUS_FAIL) {
+            setStatus(L"Ready. Pick a bait, then click Run test.", STATUS_IDLE);
+        }
     } else {
         EnableWindow(g.combo, FALSE);
+        setStatus(L"No active bait found. Check that ABA is installed and running.", STATUS_FAIL);
     }
+    InvalidateRect(g.combo, nullptr, TRUE);
 }
 
 static void startTest() {
@@ -684,14 +704,249 @@ static void startTest() {
     EnableWindow(g.runBtn, FALSE);
     EnableWindow(g.copyBtn, FALSE);
     EnableWindow(g.combo, FALSE);
-    setStatus(L"Running...", RGB(176, 120, 0));
+    setStatus(L"Running the test. This takes about 15 seconds...", STATUS_RUN);
     SetWindowTextW(g.log, L"Preparing the test...\r\n");
+    InvalidateRect(g.runBtn, nullptr, TRUE);
+    InvalidateRect(g.copyBtn, nullptr, TRUE);
     if (g.worker.joinable()) g.worker.join();
     HWND hwnd = g.hwnd;
     g.worker = std::thread([hwnd, target]() {
         TestResult* r = new TestResult(runTest(target));
         PostMessageW(hwnd, WM_APP_DONE, r->passed ? 1 : 0, (LPARAM)r);
     });
+}
+
+// Draws the pressed/hover state of the two owner-drawn buttons.
+static LRESULT CALLBACK hoverProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) {
+    bool primary = (h == g.runBtn);
+    WNDPROC old = primary ? g.runProc : g.copyProc;
+    if (msg == WM_MOUSEMOVE) {
+        bool& hv = primary ? g.hoverRun : g.hoverCopy;
+        if (!hv) {
+            hv = true;
+            TRACKMOUSEEVENT tme{sizeof tme, TME_LEAVE, h, 0};
+            TrackMouseEvent(&tme);
+            InvalidateRect(h, nullptr, TRUE);
+        }
+    } else if (msg == WM_MOUSELEAVE) {
+        bool& hv = primary ? g.hoverRun : g.hoverCopy;
+        if (hv) {
+            hv = false;
+            InvalidateRect(h, nullptr, TRUE);
+        }
+    } else if (msg == WM_NCDESTROY) {
+        SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)old);
+    }
+    return CallWindowProcW(old, h, msg, wParam, lParam);
+}
+
+static void paintWindow(HWND hwnd, HDC dc) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) return;
+    auto S = [](int v) -> int { return (int)(v * g.scale + 0.5); };
+
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    int saved = SaveDC(mem);
+    HGDIOBJ trash[16];
+    int ntrash = 0;
+
+    HBRUSH bg = CreateSolidBrush(C_BG);
+    FillRect(mem, &rc, bg);
+    DeleteObject(bg);
+
+    int m = S(24);
+
+    // App icon: rounded blue tile with a white check mark.
+    RECT ico{m, S(22), m + S(44), S(66)};
+    HBRUSH ab = CreateSolidBrush(C_ACCENT);
+    HPEN ap = CreatePen(PS_SOLID, 1, C_ACCENT);
+    SelectObject(mem, ab);
+    SelectObject(mem, ap);
+    RoundRect(mem, ico.left, ico.top, ico.right, ico.bottom, S(12), S(12));
+    SelectObject(mem, GetStockObject(NULL_PEN));
+    HPEN cpen = CreatePen(PS_SOLID, S(3), RGB(255, 255, 255));
+    SelectObject(mem, cpen);
+    POINT chk[3] = {{m + S(11), S(44)}, {m + S(19), S(52)}, {m + S(33), S(36)}};
+    Polyline(mem, chk, 3);
+    trash[ntrash++] = cpen;
+    trash[ntrash++] = ap;
+    trash[ntrash++] = ab;
+
+    SetBkMode(mem, TRANSPARENT);
+
+    // Title and subtitle.
+    SelectObject(mem, g.fTitle);
+    SetTextColor(mem, C_TEXT);
+    RECT tr{m + S(58), S(14), rc.right - m, S(48)};
+    DrawTextW(mem, L"ABA Any Test", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(mem, g.fSub);
+    SetTextColor(mem, C_MUTED);
+    RECT sr{m + S(58), S(48), rc.right - m, S(72)};
+    DrawTextW(mem, L"Runs one harmless bait test, then shows how ABA marked the alert.",
+              -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // Divider.
+    HPEN dp = CreatePen(PS_SOLID, 1, C_LINE);
+    SelectObject(mem, dp);
+    MoveToEx(mem, m, S(92), nullptr);
+    LineTo(mem, rc.right - m, S(92));
+    trash[ntrash++] = dp;
+
+    // Label over the drop-down.
+    SelectObject(mem, g.fLabel);
+    SetTextColor(mem, C_MUTED);
+    RECT lr{m, S(104), rc.right - m, S(124)};
+    DrawTextW(mem, L"TEST TO RUN", -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    // Status pill.
+    RECT pill{m, S(180), rc.right - m, S(218)};
+    COLORREF pbg, pfg, pdot;
+    switch (g.statusKind) {
+        case STATUS_RUN:
+            pbg = RGB(42, 35, 21); pfg = RGB(245, 185, 66); pdot = RGB(245, 185, 66);
+            break;
+        case STATUS_PASS:
+            pbg = RGB(18, 42, 29); pfg = RGB(74, 222, 128); pdot = RGB(34, 197, 94);
+            break;
+        case STATUS_FAIL:
+            pbg = RGB(45, 22, 22); pfg = RGB(248, 113, 113); pdot = RGB(239, 68, 68);
+            break;
+        default:
+            pbg = RGB(24, 32, 44); pfg = RGB(160, 176, 198); pdot = RGB(100, 116, 139);
+            break;
+    }
+    HBRUSH pb = CreateSolidBrush(pbg);
+    HPEN pp = CreatePen(PS_SOLID, 1, pbg);
+    SelectObject(mem, pb);
+    SelectObject(mem, pp);
+    RoundRect(mem, pill.left, pill.top, pill.right, pill.bottom, S(10), S(10));
+    HBRUSH db = CreateSolidBrush(pdot);
+    SelectObject(mem, db);
+    SelectObject(mem, GetStockObject(NULL_PEN));
+    Ellipse(mem, pill.left + S(14), pill.top + S(14), pill.left + S(24), pill.top + S(24));
+    trash[ntrash++] = db;
+    trash[ntrash++] = pp;
+    trash[ntrash++] = pb;
+    SelectObject(mem, g.fStatus);
+    SetTextColor(mem, pfg);
+    RECT str{pill.left + S(34), pill.top, pill.right - S(12), pill.bottom};
+    DrawTextW(mem, g.statusText.c_str(), -1, &str,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // Frame around the log box.
+    int bh = S(38);
+    int btnY = rc.bottom - m - bh;
+    int logTop = S(236);
+    int logBottom = btnY - S(16);
+    HBRUSH lb = CreateSolidBrush(C_LINE);
+    RECT lf{m - 1, logTop - 1, rc.right - m + 1, logBottom + 1};
+    FillRect(mem, &lf, lb);
+    DeleteObject(lb);
+
+    RestoreDC(mem, saved);
+    for (int i = 0; i < ntrash; ++i) DeleteObject(trash[i]);
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static void drawOwnerButton(const DRAWITEMSTRUCT* dis) {
+    auto S = [](int v) -> int { return (int)(v * g.scale + 0.5); };
+    bool primary = (dis->CtlID == IDC_RUN);
+    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    bool hover = primary ? g.hoverRun : g.hoverCopy;
+
+    COLORREF fill, text, border;
+    if (primary) {
+        fill = disabled ? RGB(37, 58, 92) : pressed ? C_ACCENT_DOWN : hover ? C_ACCENT_HOVER : C_ACCENT;
+        text = disabled ? RGB(147, 164, 188) : RGB(255, 255, 255);
+        border = fill;
+    } else {
+        fill = disabled ? RGB(18, 24, 34) : pressed ? RGB(30, 41, 59) : hover ? RGB(26, 35, 49) : RGB(20, 27, 38);
+        text = disabled ? RGB(100, 116, 139) : RGB(203, 213, 225);
+        border = disabled ? RGB(34, 44, 60) : RGB(60, 75, 98);
+    }
+
+    HBRUSH b = CreateSolidBrush(fill);
+    HPEN p = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(dis->hDC, b);
+    HGDIOBJ op = SelectObject(dis->hDC, p);
+    RoundRect(dis->hDC, dis->rcItem.left, dis->rcItem.top, dis->rcItem.right, dis->rcItem.bottom,
+              S(10), S(10));
+    SelectObject(dis->hDC, op);
+    SelectObject(dis->hDC, ob);
+    DeleteObject(p);
+    DeleteObject(b);
+
+    wchar_t txt[64] = L"";
+    GetWindowTextW(dis->hwndItem, txt, 64);
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, text);
+    HGDIOBJ of = SelectObject(dis->hDC, g.fBtn);
+    RECT r = dis->rcItem;
+    DrawTextW(dis->hDC, txt, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dis->hDC, of);
+
+    if ((dis->itemState & ODS_FOCUS) && !disabled) {
+        RECT f = dis->rcItem;
+        InflateRect(&f, -S(4), -S(4));
+        HPEN fp = CreatePen(PS_SOLID, 1, primary ? RGB(147, 197, 253) : C_ACCENT);
+        HGDIOBJ ofp = SelectObject(dis->hDC, fp);
+        HGDIOBJ onb = SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+        RoundRect(dis->hDC, f.left, f.top, f.right, f.bottom, S(7), S(7));
+        SelectObject(dis->hDC, onb);
+        SelectObject(dis->hDC, ofp);
+        DeleteObject(fp);
+    }
+}
+
+static void drawOwnerCombo(const DRAWITEMSTRUCT* dis) {
+    auto S = [](int v) -> int { return (int)(v * g.scale + 0.5); };
+    UINT idx = dis->itemID;
+    bool empty = false;
+    if (idx == (UINT)-1) {
+        int c = (int)SendMessageW(g.combo, CB_GETCURSEL, 0, 0);
+        if (c < 0) empty = true;
+        else idx = (UINT)c;
+    }
+    bool inList = (dis->itemState & ODS_COMBOBOXEDIT) == 0;
+    bool selected = (dis->itemState & ODS_SELECTED) != 0;
+
+    COLORREF bg = C_FIELD;
+    if (inList && selected) bg = C_ACCENT_DOWN;
+    HBRUSH b = CreateSolidBrush(bg);
+    FillRect(dis->hDC, &dis->rcItem, b);
+    DeleteObject(b);
+
+    std::wstring text;
+    if (!empty) {
+        int len = (int)SendMessageW(g.combo, CB_GETLBTEXTLEN, idx, 0);
+        if (len > 0) {
+            text.resize((size_t)len + 1);
+            SendMessageW(g.combo, CB_GETLBTEXT, idx, (LPARAM)&text[0]);
+            text.resize((size_t)len);
+        }
+    } else {
+        text = L"(no active bait found)";
+    }
+
+    RECT tr = dis->rcItem;
+    tr.left += S(10);
+    tr.right -= S(6);
+    SetBkMode(dis->hDC, TRANSPARENT);
+    COLORREF fg = C_TEXT;
+    if (empty) fg = RGB(100, 116, 139);
+    else if (inList && selected) fg = RGB(255, 255, 255);
+    if (dis->itemState & ODS_DISABLED) fg = RGB(100, 116, 139);
+    SetTextColor(dis->hDC, fg);
+    HGDIOBJ of = SelectObject(dis->hDC, g.fCombo);
+    DrawTextW(dis->hDC, text.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dis->hDC, of);
 }
 
 static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -704,77 +959,89 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (dpi <= 0) dpi = 96;
             g.scale = dpi / 96.0;
 
-            g.fTitle = makeFont(19, 600, L"Segoe UI", dpi);
+            g.fTitle = makeFont(21, 700, L"Segoe UI", dpi);
             g.fSub = makeFont(10, FW_NORMAL, L"Segoe UI", dpi);
-            g.fStatus = makeFont(13, 600, L"Segoe UI", dpi);
+            g.fLabel = makeFont(8, 700, L"Segoe UI", dpi);
+            g.fStatus = makeFont(11, 600, L"Segoe UI", dpi);
             g.fLog = makeFont(10, FW_NORMAL, L"Consolas", dpi);
-            g.accent = CreateSolidBrush(RGB(43, 107, 228));
+            g.fBtn = makeFont(10, 600, L"Segoe UI", dpi);
+            g.fCombo = makeFont(10, FW_NORMAL, L"Segoe UI", dpi);
+            g.logBrush = CreateSolidBrush(C_LOG_BG);
 
             HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
-            g.title = CreateWindowExW(0, L"STATIC", L"ABA Any Test",
-                                      WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
-                                      hwnd, (HMENU)(INT_PTR)IDC_TITLE, inst, nullptr);
-            g.sub = CreateWindowExW(0, L"STATIC",
-                                    L"Runs one harmless bait test, then checks how ABA marked the alert.",
-                                    WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
-                                    hwnd, (HMENU)(INT_PTR)IDC_SUB, inst, nullptr);
-            g.label = CreateWindowExW(0, L"STATIC", L"Test to run:",
-                                      WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
-                                      hwnd, (HMENU)(INT_PTR)IDC_LABEL, inst, nullptr);
             g.combo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+                                          CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
                                       0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_COMBO, inst, nullptr);
-            g.status = CreateWindowExW(0, L"STATIC", L"Ready. Click Run test to start.",
-                                       WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
-                                       hwnd, (HMENU)(INT_PTR)IDC_STATUS, inst, nullptr);
-            g.log = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            g.log = CreateWindowExW(0, L"EDIT", L"",
                                     WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
                                         ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL,
                                     0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_LOG, inst, nullptr);
             g.runBtn = CreateWindowExW(0, L"BUTTON", L"Run test",
-                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                        0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_RUN, inst, nullptr);
             g.copyBtn = CreateWindowExW(0, L"BUTTON", L"Copy log",
-                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_COPY, inst, nullptr);
 
-            SendMessageW(g.title, WM_SETFONT, (WPARAM)g.fTitle, TRUE);
-            SendMessageW(g.sub, WM_SETFONT, (WPARAM)g.fSub, TRUE);
-            SendMessageW(g.label, WM_SETFONT, (WPARAM)g.fSub, TRUE);
-            SendMessageW(g.combo, WM_SETFONT, (WPARAM)g.fSub, TRUE);
+            SendMessageW(g.combo, WM_SETFONT, (WPARAM)g.fCombo, TRUE);
             SendMessageW(g.combo, CB_SETDROPPEDWIDTH, (WPARAM)(int)(700 * g.scale + 0.5), 0);
-            SendMessageW(g.status, WM_SETFONT, (WPARAM)g.fStatus, TRUE);
             SendMessageW(g.log, WM_SETFONT, (WPARAM)g.fLog, TRUE);
-            SendMessageW(g.runBtn, WM_SETFONT, (WPARAM)g.fSub, TRUE);
-            SendMessageW(g.copyBtn, WM_SETFONT, (WPARAM)g.fSub, TRUE);
+
+            // Dark title bar, dark drop-down and dark scrollbar where Windows allows it.
+            BOOL dark = TRUE;
+            DwmSetWindowAttribute(hwnd, 20, &dark, sizeof dark);
+            SetWindowTheme(g.combo, L"DarkMode_Explorer", nullptr);
+            SetWindowTheme(g.log, L"DarkMode_Explorer", nullptr);
+
+            g.runProc = (WNDPROC)SetWindowLongPtrW(g.runBtn, GWLP_WNDPROC, (LONG_PTR)hoverProc);
+            g.copyProc = (WNDPROC)SetWindowLongPtrW(g.copyBtn, GWLP_WNDPROC, (LONG_PTR)hoverProc);
 
             layoutControls();
             refreshBaits();
             return 0;
         }
+        case WM_MEASUREITEM: {
+            MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
+            if (mis && mis->CtlID == IDC_COMBO) {
+                mis->itemHeight = (UINT)(int)(30 * g.scale + 0.5);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_DRAWITEM: {
+            const DRAWITEMSTRUCT* dis = (const DRAWITEMSTRUCT*)lParam;
+            if (dis && (dis->CtlID == IDC_RUN || dis->CtlID == IDC_COPY)) {
+                drawOwnerButton(dis);
+                return TRUE;
+            }
+            if (dis && dis->CtlID == IDC_COMBO) {
+                drawOwnerCombo(dis);
+                return TRUE;
+            }
+            break;
+        }
         case WM_SIZE:
             layoutControls();
             return 0;
+        case WM_ERASEBKGND:
+            return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(hwnd, &ps);
-            RECT rc{};
-            GetClientRect(hwnd, &rc);
-            int barH = (int)(4 * g.scale + 0.5);
-            if (barH < 3) barH = 3;
-            RECT bar{0, 0, rc.right, barH};
-            FillRect(dc, &bar, g.accent);
+            paintWindow(hwnd, dc);
             EndPaint(hwnd, &ps);
             return 0;
         }
         case WM_CTLCOLORSTATIC: {
-            HDC dc = (HDC)wParam;
             HWND c = (HWND)lParam;
-            SetBkMode(dc, TRANSPARENT);
-            if (c == g.status) SetTextColor(dc, g.statusColor);
-            else if (c == g.title) SetTextColor(dc, RGB(24, 24, 24));
-            else SetTextColor(dc, RGB(96, 96, 96));
-            return (LRESULT)(INT_PTR)GetSysColorBrush(COLOR_WINDOW);
+            if (c == g.log) {
+                HDC dc = (HDC)wParam;
+                SetTextColor(dc, C_LOG_TEXT);
+                SetBkColor(dc, C_LOG_BG);
+                return (LRESULT)(INT_PTR)g.logBrush;
+            }
+            break;
         }
         case WM_COMMAND: {
             int id = LOWORD(wParam);
@@ -782,22 +1049,27 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 startTest();
             } else if (id == IDC_COPY && HIWORD(wParam) == BN_CLICKED) {
                 copyLogToClipboard();
+            } else if (id == IDC_COMBO && HIWORD(wParam) == CBN_SELCHANGE) {
+                InvalidateRect(g.combo, nullptr, TRUE);
             }
             return 0;
         }
         case WM_APP_DONE: {
             std::unique_ptr<TestResult> r((TestResult*)lParam);
             g.running = false;
+            g.hoverRun = false;
+            g.hoverCopy = false;
             EnableWindow(g.runBtn, TRUE);
             EnableWindow(g.copyBtn, TRUE);
+            InvalidateRect(g.runBtn, nullptr, TRUE);
+            InvalidateRect(g.copyBtn, nullptr, TRUE);
             refreshBaits();
-            if (g.choices.empty()) EnableWindow(g.combo, FALSE);
             if (r) {
                 SetWindowTextW(g.log, u8to16(r->log).c_str());
                 if (r->passed) {
-                    setStatus(L"PASS - ABA marked the alert as a test.", RGB(22, 130, 60));
+                    setStatus(L"PASS - ABA marked the alert as a test.", STATUS_PASS);
                 } else {
-                    setStatus(L"FAIL - ABA did not mark the alert as a test.", RGB(190, 40, 40));
+                    setStatus(L"FAIL - ABA did not mark the alert as a test.", STATUS_FAIL);
                 }
             }
             return 0;
@@ -846,8 +1118,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
     if (dpi <= 0) dpi = 96;
     double s = dpi / 96.0;
 
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{0, 0, (LONG)(740 * s + 0.5), (LONG)(560 * s + 0.5)};
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    RECT rc{0, 0, (LONG)(780 * s + 0.5), (LONG)(640 * s + 0.5)};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     RECT work{};
@@ -864,7 +1136,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
 
     ShowWindow(hwnd, showCmd ? showCmd : SW_SHOWNORMAL);
     UpdateWindow(hwnd);
-    SetFocus(GetDlgItem(hwnd, IDC_RUN));
+    SetFocus(g.combo);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
