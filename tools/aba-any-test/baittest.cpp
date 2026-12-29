@@ -277,7 +277,8 @@ static int runReader(const std::wstring& target) {
             std::string rec = "{\"pid\":" + std::string(pids) + ",\"nonce\":\"" + pids +
                               "\",\"since\":\"" + since + "\",\"created\":" + std::to_string(created) +
                               ",\"target\":\"" + jsonEscape(u16to8(target)) + "\"}";
-            writeFileBytes(programDataDir() + L"\\pending-test.json", rec);
+            if (!writeFileBytes(programDataDir() + L"\\pending-test.json", rec))
+                line("could not write pending-test.json (error " + std::to_string(GetLastError()) + ")");
         }
         ResumeThread(pi.hThread);
         WaitForSingleObject(pi.hProcess, 5000);
@@ -434,10 +435,25 @@ static TestResult runTest(const std::string& chosenTarget) {
     std::wstring dataDir = programDataDir();
     addLine(log, "Data folder: " + u16to8(dataDir));
 
+    // The app must be able to read and write the FileAccessMonitor folder.
+    {
+        std::wstring probe = dataDir + L"\\aba-any-test-probe.tmp";
+        HANDLE ph = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (ph == INVALID_HANDLE_VALUE) {
+            addLine(log, "FAIL: this app needs access to the FileAccessMonitor folder to run.");
+            addLine(log, "Could not write to " + u16to8(dataDir) + " (error " + std::to_string(GetLastError()) + ").");
+            addLine(log, "Run this app as administrator, or give your user access to that folder.");
+            return res;
+        }
+        CloseHandle(ph);
+    }
+
     std::string stateText;
     if (!readFileBytes(dataDir + L"\\state.json", stateText)) {
-        addLine(log, "FAIL: cannot open state.json (error " + std::to_string(GetLastError()) + ").");
-        addLine(log, "Is ABA installed and running? This app must run as administrator.");
+        addLine(log, "FAIL: this app needs access to the FileAccessMonitor folder to run.");
+        addLine(log, "Could not read " + u16to8(dataDir) + "\\state.json (error " + std::to_string(GetLastError()) + ").");
+        addLine(log, "Check that ABA is installed and running, and that your user can read that folder.");
         return res;
     }
     mini_json::Value state;
