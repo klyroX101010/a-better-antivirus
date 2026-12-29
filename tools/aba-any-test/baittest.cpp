@@ -607,6 +607,32 @@ static TestResult runTest(const std::string& chosenTarget) {
         }
     }
 
+    // Show the start of the copied file (the text robocopy copied).
+    std::string copiedText;
+    if (readFileBytes(stagedPath, copiedText)) {
+        addLine(log, "Copied file content (" + u16to8(stagedPath) + ", " + std::to_string(copiedText.size()) + " bytes):");
+        size_t limit = copiedText.size() > 512 ? 512 : copiedText.size();
+        std::string cur;
+        auto flush = [&]() {
+            addLine(log, "  " + cur);
+            cur.clear();
+        };
+        for (size_t i = 0; i < limit; ++i) {
+            unsigned char c = (unsigned char)copiedText[i];
+            if (c == '\r') continue;
+            if (c == '\n') {
+                flush();
+                continue;
+            }
+            if (c < 0x20 && c != '\t') c = '.';
+            cur += (char)c;
+        }
+        if (!cur.empty()) flush();
+        if (copiedText.size() > limit) addLine(log, "  ... (shortened)");
+    } else {
+        addLine(log, "Copied file content: cannot read " + u16to8(stagedPath));
+    }
+
     // Remove our own leftover record, if the service did not.
     std::string leftText;
     if (readFileBytes(testFile, leftText)) {
