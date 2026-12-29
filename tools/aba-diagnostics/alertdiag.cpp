@@ -1378,16 +1378,19 @@ static const int IDC_COPY = 105;
 static const int IDC_REVEAL = 106;
 static const int IDC_TAB_FIRST = 200; // 200..203: Summary, What it did, Safe, Private
 
-static const COLORREF C_BG = RGB(8, 16, 13);
-static const COLORREF C_CARD = RGB(14, 25, 21);
-static const COLORREF C_LINE = RGB(30, 50, 41);
-static const COLORREF C_TEXT = RGB(230, 242, 235);
-static const COLORREF C_MUTED = RGB(138, 166, 150);
-static const COLORREF C_ACCENT = RGB(45, 190, 140);
-static const COLORREF C_ACCENT_HOVER = RGB(62, 208, 158);
-static const COLORREF C_ACCENT_DOWN = RGB(35, 160, 118);
-static const COLORREF C_FIX = RGB(148, 220, 190);
-static const COLORREF C_FIELD = RGB(12, 22, 18);
+// Same palette as ABA Any Test.
+static const COLORREF C_BG = RGB(15, 20, 27);
+static const COLORREF C_CARD = RGB(21, 28, 38);
+static const COLORREF C_LINE = RGB(34, 44, 60);
+static const COLORREF C_TEXT = RGB(232, 238, 246);
+static const COLORREF C_MUTED = RGB(138, 152, 172);
+static const COLORREF C_ACCENT = RGB(59, 130, 246);
+static const COLORREF C_ACCENT_HOVER = RGB(77, 146, 255);
+static const COLORREF C_ACCENT_DOWN = RGB(37, 99, 235);
+static const COLORREF C_FIX = RGB(147, 197, 253);
+static const COLORREF C_FIELD = RGB(21, 28, 38);
+static const COLORREF C_LOG_BG = RGB(10, 14, 20);
+static const COLORREF C_LOG_TEXT = RGB(203, 213, 225);
 static const COLORREF C_WARN = RGB(245, 185, 66);
 static const COLORREF C_RED = RGB(239, 68, 68);
 
@@ -1680,21 +1683,21 @@ static void drawOwnerButton(const DRAWITEMSTRUCT* dis) {
         fill = disabled ? RGB(30, 62, 52) : pressed ? C_ACCENT_DOWN : hover ? C_ACCENT_HOVER : C_ACCENT;
         text = disabled ? RGB(120, 150, 138) : RGB(255, 255, 255);
         border = fill;
-    } else if (secondary) {
-        fill = disabled ? RGB(14, 22, 19) : pressed ? RGB(26, 44, 37) : hover ? RGB(22, 38, 31) : RGB(16, 28, 24);
-        text = disabled ? RGB(100, 116, 108) : RGB(220, 236, 226);
-        border = disabled ? C_LINE : RGB(56, 86, 72);
+    }     else if (secondary) {
+        fill = disabled ? RGB(18, 24, 34) : pressed ? RGB(30, 41, 59) : hover ? RGB(26, 35, 49) : RGB(20, 27, 38);
+        text = disabled ? RGB(100, 116, 139) : C_LOG_TEXT;
+        border = disabled ? C_LINE : RGB(60, 75, 98);
     } else {
         // Tab buttons.
         bool active = tabBtn && (dis->CtlID - IDC_TAB_FIRST) == g.tab;
         if (active) {
-            fill = RGB(20, 64, 48);
-            text = RGB(190, 250, 220);
+            fill = RGB(30, 58, 95);
+            text = RGB(191, 219, 254);
             border = C_ACCENT;
         } else {
-            fill = pressed ? RGB(24, 40, 34) : hover ? RGB(20, 34, 28) : RGB(13, 22, 19);
-            text = RGB(190, 208, 198);
-            border = C_LINE;
+            fill = pressed ? RGB(30, 41, 59) : hover ? RGB(26, 35, 49) : RGB(20, 27, 38);
+            text = RGB(203, 213, 225);
+            border = disabled ? C_LINE : RGB(60, 75, 98);
         }
     }
 
@@ -1742,7 +1745,7 @@ static void drawOwnerCombo(const DRAWITEMSTRUCT* dis) {
     bool inList = (dis->itemState & ODS_COMBOBOXEDIT) == 0;
     bool selected = (dis->itemState & ODS_SELECTED) != 0;
     COLORREF bg = C_FIELD;
-    if (inList && selected) bg = RGB(20, 64, 48);
+    if (inList && selected) bg = C_ACCENT_DOWN;
     HBRUSH b = CreateSolidBrush(bg);
     FillRect(dis->hDC, &dis->rcItem, b);
     DeleteObject(b);
@@ -1825,11 +1828,11 @@ static void paintWindow(HWND hwnd, HDC dc) {
     RECT pill{m, S(142), rc.right - m, S(178)};
     COLORREF pbg, pfg, pdot;
     if (g.pillLevel == 2) {
-        pbg = RGB(42, 20, 20); pfg = RGB(248, 140, 140); pdot = C_RED;
+        pbg = RGB(45, 22, 22); pfg = RGB(248, 113, 113); pdot = C_RED;
     } else if (g.pillLevel == 1) {
-        pbg = RGB(42, 34, 18); pfg = C_WARN; pdot = C_WARN;
+        pbg = RGB(42, 35, 21); pfg = C_WARN; pdot = C_WARN;
     } else {
-        pbg = RGB(16, 44, 33); pfg = RGB(90, 230, 170); pdot = RGB(45, 190, 140);
+        pbg = RGB(18, 42, 29); pfg = RGB(74, 222, 128); pdot = RGB(34, 197, 94);
     }
     HBRUSH pb = CreateSolidBrush(pbg);
     HPEN pp = CreatePen(PS_SOLID, 1, pbg);
@@ -2010,7 +2013,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g.fCardTitle = makeFont(11, 700, L"Segoe UI", dpi);
             g.fBody = makeFont(10, FW_NORMAL, L"Segoe UI", dpi);
             g.fMono = makeFont(10, FW_NORMAL, L"Consolas", dpi);
-            g.fieldBrush = CreateSolidBrush(C_FIELD);
+            g.fieldBrush = CreateSolidBrush(C_LOG_BG);
 
             HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
             g.combo = CreateWindowExW(0, L"COMBOBOX", L"",
@@ -2044,6 +2047,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             DwmSetWindowAttribute(hwnd, 20, &dark, sizeof dark);
             SetWindowTheme(g.combo, L"DarkMode_Explorer", nullptr);
             SetWindowTheme(g.edit, L"DarkMode_Explorer", nullptr);
+            SetWindowTheme(hwnd, L"DarkMode_Explorer", nullptr);
 
             HWND handles[7] = {g.refreshBtn, g.copyBtn, g.revealBtn, g.tabs[0], g.tabs[1], g.tabs[2], g.tabs[3]};
             for (int i = 0; i < 7; ++i) {
@@ -2071,6 +2075,15 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             drawOwnerButton(dis);
             return TRUE;
         }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            paintWindow(hwnd, dc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
         case WM_SIZE:
             layoutControls();
             return 0;
@@ -2079,8 +2092,8 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             HWND c = (HWND)lParam;
             if (c == g.edit) {
                 HDC dc = (HDC)wParam;
-                SetTextColor(dc, C_TEXT);
-                SetBkColor(dc, C_FIELD);
+                SetTextColor(dc, C_LOG_TEXT);
+                SetBkColor(dc, C_LOG_BG);
                 return (LRESULT)(INT_PTR)g.fieldBrush;
             }
             break;
