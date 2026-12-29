@@ -791,7 +791,7 @@ static bool checkDataAccess(const std::wstring& dataDir, std::wstring& why) {
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (rh == INVALID_HANDLE_VALUE) {
-        why = L"This app needs access to the FileAccessMonitor folder to run. Run it as administrator, or give your user access to that folder.";
+        why = L"This app needs access to the FileAccessMonitor folder to run.";
         return false;
     }
     CloseHandle(rh);
@@ -799,7 +799,7 @@ static bool checkDataAccess(const std::wstring& dataDir, std::wstring& why) {
     HANDLE ph = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
     if (ph == INVALID_HANDLE_VALUE) {
-        why = L"This app needs access to the FileAccessMonitor folder to run. Run it as administrator, or give your user access to that folder.";
+        why = L"This app needs access to the FileAccessMonitor folder to run.";
         return false;
     }
     CloseHandle(ph);
@@ -864,7 +864,7 @@ static void refreshBaits() {
         EnableWindow(g.combo, FALSE);
         if (g.runBtn) EnableWindow(g.runBtn, FALSE);
         if (!stateOk) {
-            setStatus(L"This app needs access to the FileAccessMonitor folder to run. Run it as administrator, or give your user access to that folder.", STATUS_FAIL);
+            setStatus(L"This app needs access to the FileAccessMonitor folder to run.", STATUS_FAIL);
         } else {
             setStatus(L"No active bait found. Check that ABA is installed and running.", STATUS_FAIL);
         }
