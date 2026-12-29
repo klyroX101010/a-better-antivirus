@@ -222,10 +222,38 @@ static std::wstring randomNumbers() {
     return out;
 }
 
-// Reader mode of the temp copy: wait, read the bait, stay alive.
+// Reader mode of the temp copy: wait, copy the bait with robocopy into a
+// staging folder, read the copied file, stay alive.
 static int runReader(const std::wstring& target) {
     Sleep(2000);
-    HANDLE h = CreateFileW(target.c_str(), GENERIC_READ,
+
+    size_t slash = target.find_last_of(L"\\/");
+    std::wstring srcDir = slash == std::wstring::npos ? L"." : target.substr(0, slash);
+    std::wstring fileName = slash == std::wstring::npos ? target : target.substr(slash + 1);
+    std::wstring stageDir = tempDir() + L"aba-test-copy";
+    CreateDirectoryW(stageDir.c_str(), nullptr);
+
+    wchar_t sysDir[MAX_PATH];
+    UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+    std::wstring robocopy = (n > 0 && n < MAX_PATH ? std::wstring(sysDir, n) : std::wstring(L"C:\\Windows\\System32")) +
+                            L"\\robocopy.exe";
+    std::wstring cmd = L"\"" + robocopy + L"\" \"" + srcDir + L"\" \"" + stageDir + L"\" \"" + fileName +
+                       L"\" /R:0 /W:0 /NJH /NJS /NP /NFL /NDL";
+    std::vector<wchar_t> mutableCmd(cmd.begin(), cmd.end());
+    mutableCmd.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(robocopy.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 15000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    std::wstring copied = stageDir + L"\\" + fileName;
+    HANDLE h = CreateFileW(copied.c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
@@ -409,6 +437,8 @@ static TestResult runTest(const std::string& chosenTarget) {
     };
 
     addLine(log, "Reader: " + u16to8(readerPath) + ", pid " + std::to_string((unsigned long)pi.dwProcessId));
+    addLine(log, "The reader copies the bait with robocopy to " + u16to8(tempDir() + L"aba-test-copy") +
+                     ", then reads the copied file.");
 
     // Exact process start FILETIME (same value ABA reads with GetProcessTimes).
     Sleep(300);
