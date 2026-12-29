@@ -227,8 +227,9 @@ static std::wstring randomNumbers() {
     return out;
 }
 
-// Reader mode of the temp copy: wait, copy the bait with robocopy into a
-// staging folder, read the copied file, stay alive.
+// Reader mode of the temp copy: wait, run robocopy to copy the bait into a
+// staging folder (registering robocopy as the test reader first), read the
+// copied file, write a small report, stay alive.
 static int runReader(const std::wstring& target) {
     Sleep(2000);
 
@@ -237,8 +238,16 @@ static int runReader(const std::wstring& target) {
     std::wstring fileName = slash == std::wstring::npos ? target : target.substr(slash + 1);
     std::wstring stageDir = tempDir() + L"aba-test-copy";
     std::wstring copied = stageDir + L"\\" + fileName;
+    std::wstring reportPath = stageDir + L"\\aba-test-result.txt";
     CreateDirectoryW(stageDir.c_str(), nullptr);
     DeleteFileW(copied.c_str()); // remove a copy from an earlier run
+    DeleteFileW(reportPath.c_str());
+
+    std::string rep;
+    auto line = [&rep](const std::string& s) {
+        rep += s;
+        rep += "\r\n";
+    };
 
     wchar_t sysDir[MAX_PATH];
     UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
@@ -252,22 +261,60 @@ static int runReader(const std::wstring& target) {
     STARTUPINFOW si{};
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
+    // Start robocopy suspended, so pending-test.json names robocopy (the
+    // process that opens the bait) before robocopy reads anything.
     if (CreateProcessW(robocopy.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE,
-                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 15000);
+                       CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
+        FILETIME cft{}, eft{}, kft{}, uft{};
+        unsigned long long created = 0;
+        if (GetProcessTimes(pi.hProcess, &cft, &eft, &kft, &uft)) created = fileTimeToU64(cft);
+        char pids[32];
+        snprintf(pids, sizeof pids, "%lu", (unsigned long)pi.dwProcessId);
+        if (created != 0) {
+            FILETIME nowFt{};
+            GetSystemTimePreciseAsFileTime(&nowFt);
+            std::string since = fileTimeToIso(u64ToFileTime(fileTimeToU64(nowFt) - 10000000ULL));
+            std::string rec = "{\"pid\":" + std::string(pids) + ",\"nonce\":\"" + pids +
+                              "\",\"since\":\"" + since + "\",\"created\":" + std::to_string(created) +
+                              ",\"target\":\"" + jsonEscape(u16to8(target)) + "\"}";
+            writeFileBytes(programDataDir() + L"\\pending-test.json", rec);
+        }
+        ResumeThread(pi.hThread);
+        WaitForSingleObject(pi.hProcess, 5000);
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        line("robocopy pid: " + std::string(pids));
+        line("robocopy start time: " + std::to_string(created));
+        line("robocopy exit code: " + std::to_string((unsigned long)code));
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+    } else {
+        line("robocopy did not start (error " + std::to_string(GetLastError()) + ")");
     }
 
+    // Read the copied file.
+    DWORD got = 0;
+    bool opened = false;
     HANDLE h = CreateFileW(copied.c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         char buf[512];
-        DWORD got = 0;
-        ReadFile(h, buf, sizeof buf, &got, nullptr);
+        opened = ReadFile(h, buf, sizeof buf, &got, nullptr) != FALSE;
         CloseHandle(h);
     }
+    line("copied file: " + u16to8(copied));
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(copied.c_str(), GetFileExInfoStandard, &fad)) {
+        unsigned long long sz = ((unsigned long long)fad.nFileSizeHigh << 32) | (unsigned long long)fad.nFileSizeLow;
+        line("copied file exists: yes (" + std::to_string(sz) + " bytes)");
+    } else {
+        line("copied file exists: no");
+    }
+    line(std::string("reader opened the copied file: ") + (opened ? "yes" : "no"));
+    line("reader read: " + std::to_string((unsigned long)got) + " bytes");
+    writeFileBytes(reportPath, rep);
+
     Sleep(60000);
     return 0;
 }
@@ -445,43 +492,24 @@ static TestResult runTest(const std::string& chosenTarget) {
     addLine(log, "Reader: " + u16to8(readerPath) + ", pid " + std::to_string((unsigned long)pi.dwProcessId));
     std::wstring stagedDir = tempDir() + L"aba-test-copy";
     std::wstring stagedPath = stagedDir + L"\\" + fileNameOf(u8to16(target));
+    std::wstring reportPath = stagedDir + L"\\aba-test-result.txt";
+    DeleteFileW(stagedPath.c_str());
+    DeleteFileW(reportPath.c_str());
     addLine(log, "The reader runs robocopy to copy the bait to " + u16to8(stagedPath) + ", then reads the copy.");
-
-    // Exact process start FILETIME (same value ABA reads with GetProcessTimes).
-    Sleep(300);
-    FILETIME creation{}, exitTime{}, kernelTime{}, userTime{};
-    unsigned long long created = 0;
-    if (GetProcessTimes(pi.hProcess, &creation, &exitTime, &kernelTime, &userTime)) {
-        created = fileTimeToU64(creation);
-    }
-    if (created == 0) {
-        addLine(log, "FAIL: could not read the start time of the test copy");
-        finish();
-        return res;
-    }
-
-    FILETIME nowFt{};
-    GetSystemTimePreciseAsFileTime(&nowFt);
-    std::string sinceIso = fileTimeToIso(u64ToFileTime(fileTimeToU64(nowFt) - 10000000ULL));
-
-    char pidChars[32];
-    snprintf(pidChars, sizeof pidChars, "%lu", (unsigned long)pi.dwProcessId);
-    std::string record = "{\"pid\":" + std::string(pidChars) +
-                         ",\"nonce\":\"" + pidChars +
-                         "\",\"since\":\"" + sinceIso +
-                         "\",\"created\":" + std::to_string(created) +
-                         ",\"target\":\"" + jsonEscape(target) + "\"}";
+    addLine(log, "Robocopy is registered as the test process in pending-test.json before it reads the bait.");
 
     std::wstring testFile = dataDir + L"\\pending-test.json";
-    if (!writeFileBytes(testFile, record)) {
-        addLine(log, "FAIL: cannot write pending-test.json (run this program as administrator)");
-        finish();
-        return res;
-    }
-    addLine(log, "Record: " + record);
-
-    // Wait for the read (~3 s) and for ABA to handle it, up to 15 s.
     std::wstring alertsDir = dataDir + L"\\alerts";
+
+    // Alert files already there before this run are not looked at.
+    std::vector<std::string> oldAlerts;
+    for (const AlertFile& f : listAlerts(alertsDir)) oldAlerts.push_back(lowerAscii(u16to8(f.path)));
+
+    FILETIME runStartFt{};
+    GetSystemTimePreciseAsFileTime(&runStartFt);
+    std::string runStartIso = fileTimeToIso(runStartFt);
+
+    // Wait for the read (about 2 s) and for ABA to handle it, up to 15 s.
     bool found = false;
     bool alertTest = false;
     std::string title, image, cmdLine, alertPath, alertTime, baitTime, baitAccess;
@@ -494,17 +522,32 @@ static TestResult runTest(const std::string& chosenTarget) {
         size_t checked = 0;
         for (const AlertFile& f : files) {
             if (++checked > 40) break;
+            std::string key = lowerAscii(u16to8(f.path));
+            if (std::find(oldAlerts.begin(), oldAlerts.end(), key) != oldAlerts.end()) continue;
             std::string text;
             if (!readFileBytes(f.path, text)) continue;
             mini_json::Value a;
             if (!mini_json::parse(text, a, nullptr)) continue;
             const mini_json::Value* proc = a.find("process");
             if (!proc || proc->type != mini_json::Value::Type::Object) continue;
-            long long pid = jint(proc, "pid", 0);
-            if (pid != (long long)pi.dwProcessId) continue;
+            const mini_json::Value* baits = a.find("baits");
+            if (!baits || baits->type != mini_json::Value::Type::Array) continue;
+            std::string hitPath, hitTime, hitAccess;
+            bool hit = false;
+            for (const auto& h : baits->array) {
+                if (h.type != mini_json::Value::Type::Object) continue;
+                if (samePath(jstr(&h, "path"), target)) {
+                    hitPath = jstr(&h, "path");
+                    hitTime = jstr(&h, "time");
+                    hitAccess = jstr(&h, "access");
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) continue;
 
             found = true;
-            alertPid = pid;
+            alertPid = jint(proc, "pid", 0);
             alertCreated = jint(proc, "createTime", 0);
             alertExited = jbool(proc, "exited", false);
             image = jstr(proc, "image");
@@ -512,34 +555,24 @@ static TestResult runTest(const std::string& chosenTarget) {
             title = jstr(&a, "title");
             alertTest = jbool(&a, "test", false);
             alertTime = jstr(&a, "time");
-            const mini_json::Value* baits = a.find("baits");
-            if (baits && baits->type == mini_json::Value::Type::Array && baits->size() > 0) {
-                const mini_json::Value* hit = baits->at(0);
-                alertPath = jstr(hit, "path");
-                baitTime = jstr(hit, "time");
-                baitAccess = jstr(hit, "access");
-            }
+            alertPath = hitPath;
+            baitTime = hitTime;
+            baitAccess = hitAccess;
             break;
         }
     }
 
     if (!found) {
-        addLine(log, "FAIL: no alert was found for pid " + std::string(pidChars) + ".");
+        addLine(log, "FAIL: no alert was found for the bait " + target + ".");
         addLine(log, "Check that the ABA service is running and the bait is still planted.");
     } else {
-        bool pidOk = alertPid == (long long)pi.dwProcessId;
-        bool createdOk = (unsigned long long)alertCreated == created;
-        bool pathOk = samePath(alertPath, target);
         addLine(log, "title   : " + title);
         addLine(log, "test    : " + std::string(alertTest ? "true" : "false"));
-        addLine(log, std::string("pid     : alert=") + pidChars + " record=" + pidChars +
-                         " match=" + (pidOk ? "yes" : "no"));
-        addLine(log, std::string("created : alert=") + std::to_string(alertCreated) +
-                         " record=" + std::to_string(created) +
-                         " match=" + (createdOk ? "yes" : "no"));
+        addLine(log, "pid     : alert=" + std::to_string(alertPid));
+        addLine(log, "created : alert=" + std::to_string(alertCreated));
         addLine(log, "path    : alert=" + alertPath);
-        addLine(log, "          record=" + target + " match=" + (pathOk ? "yes" : "no"));
-        addLine(log, "time    : bait=" + baitTime + " | since=" + sinceIso + " | alert=" + alertTime);
+        addLine(log, "          bait =" + target + " match=yes");
+        addLine(log, "time    : bait=" + baitTime + " | alert=" + alertTime);
         addLine(log, "process : image=" + image + " exited=" + (alertExited ? "true" : "false") +
                          " access=" + baitAccess);
         if (!cmdLine.empty()) addLine(log, "command : " + cmdLine);
@@ -552,13 +585,26 @@ static TestResult runTest(const std::string& chosenTarget) {
         }
     }
 
-    // Show where robocopy put its copy, and whether the copy finished.
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (GetFileAttributesExW(stagedPath.c_str(), GetFileExInfoStandard, &fad)) {
-        unsigned long long sz = ((unsigned long long)fad.nFileSizeHigh << 32) | (unsigned long long)fad.nFileSizeLow;
-        addLine(log, "Copied file: " + u16to8(stagedPath) + " (exists, " + std::to_string(sz) + " bytes)");
+    // Show the reader's report: what robocopy did, and whether the reader
+    // opened the copied file.
+    std::string report;
+    for (int i = 0; i < 40; ++i) {
+        report.clear();
+        if (readFileBytes(reportPath, report) && report.find("reader read:") != std::string::npos) break;
+        Sleep(250);
+    }
+    addLine(log, "Reader report (" + u16to8(reportPath) + "):");
+    if (report.empty()) {
+        addLine(log, "  no report from the reader");
     } else {
-        addLine(log, "Copied file: " + u16to8(stagedPath) + " (not there)");
+        size_t start = 0;
+        while (start < report.size()) {
+            size_t end = report.find("\r\n", start);
+            if (end == std::string::npos) end = report.size();
+            std::string lineText = report.substr(start, end - start);
+            if (!lineText.empty()) addLine(log, "  " + lineText);
+            start = end + 2;
+        }
     }
 
     // Remove our own leftover record, if the service did not.
@@ -566,8 +612,8 @@ static TestResult runTest(const std::string& chosenTarget) {
     if (readFileBytes(testFile, leftText)) {
         mini_json::Value left;
         if (mini_json::parse(leftText, left, nullptr) &&
-            jint(&left, "pid", -1) == (long long)pi.dwProcessId &&
-            jint(&left, "created", -1) == (long long)created) {
+            samePath(jstr(&left, "target"), target) &&
+            jstr(&left, "since") >= runStartIso) {
             deleteFile(testFile);
         }
     }
