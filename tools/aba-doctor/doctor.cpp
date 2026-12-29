@@ -767,7 +767,7 @@ static void runChecks(Snapshot& snap) {
         int sync = countSyncToolsRunning();
         if (sync > 0) {
             add(L_NOTE, L"Sync and backup software",
-                L"Sync or backup software is running (names hidden). It may read baits. If it does, answer \\"It's mine\\" in the ABA app.");
+                L"Sync or backup software is running (names hidden). It may read baits. If it does, answer \"It's mine\" in the ABA app.");
         } else {
             add(L_OK, L"Sync and backup software", L"None of the known sync or backup programs is running.");
         }
