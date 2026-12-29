@@ -496,6 +496,7 @@ static TestResult runTest(const std::string& chosenTarget) {
     DeleteFileW(stagedPath.c_str());
     DeleteFileW(reportPath.c_str());
     addLine(log, "The reader runs robocopy to copy the bait to " + u16to8(stagedPath) + ", then reads the copy.");
+    addLine(log, "ABA freezes robocopy the moment it opens the bait and then kills it, so robocopy may not get to write the copy.");
     addLine(log, "Robocopy is registered as the test process in pending-test.json before it reads the bait.");
 
     std::wstring testFile = dataDir + L"\\pending-test.json";
@@ -631,6 +632,8 @@ static TestResult runTest(const std::string& chosenTarget) {
         if (copiedText.size() > limit) addLine(log, "  ... (shortened)");
     } else {
         addLine(log, "Copied file content: cannot read " + u16to8(stagedPath));
+        addLine(log, "There is no copy to read: ABA froze robocopy when it opened the bait and killed it (exit code 241 = 0xF1).");
+        addLine(log, "The frozen robocopy never wrote the file. This is ABA stopping the test process, not a copy error.");
     }
 
     // Remove our own leftover record, if the service did not.
