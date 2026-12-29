@@ -140,6 +140,11 @@ static std::wstring tempDir() {
     return std::wstring(buf, n);
 }
 
+static std::wstring fileNameOf(const std::wstring& p) {
+    size_t slash = p.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? p : p.substr(slash + 1);
+}
+
 static std::string lowerAscii(std::string s) {
     for (char& c : s) {
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
@@ -231,7 +236,9 @@ static int runReader(const std::wstring& target) {
     std::wstring srcDir = slash == std::wstring::npos ? L"." : target.substr(0, slash);
     std::wstring fileName = slash == std::wstring::npos ? target : target.substr(slash + 1);
     std::wstring stageDir = tempDir() + L"aba-test-copy";
+    std::wstring copied = stageDir + L"\\" + fileName;
     CreateDirectoryW(stageDir.c_str(), nullptr);
+    DeleteFileW(copied.c_str()); // remove a copy from an earlier run
 
     wchar_t sysDir[MAX_PATH];
     UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
@@ -252,7 +259,6 @@ static int runReader(const std::wstring& target) {
         CloseHandle(pi.hProcess);
     }
 
-    std::wstring copied = stageDir + L"\\" + fileName;
     HANDLE h = CreateFileW(copied.c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -437,8 +443,9 @@ static TestResult runTest(const std::string& chosenTarget) {
     };
 
     addLine(log, "Reader: " + u16to8(readerPath) + ", pid " + std::to_string((unsigned long)pi.dwProcessId));
-    addLine(log, "The reader copies the bait with robocopy to " + u16to8(tempDir() + L"aba-test-copy") +
-                     ", then reads the copied file.");
+    std::wstring stagedDir = tempDir() + L"aba-test-copy";
+    std::wstring stagedPath = stagedDir + L"\\" + fileNameOf(u8to16(target));
+    addLine(log, "The reader runs robocopy to copy the bait to " + u16to8(stagedPath) + ", then reads the copy.");
 
     // Exact process start FILETIME (same value ABA reads with GetProcessTimes).
     Sleep(300);
@@ -543,6 +550,15 @@ static TestResult runTest(const std::string& chosenTarget) {
         } else {
             addLine(log, "FAIL: ABA marked the alert as an ordinary alert.");
         }
+    }
+
+    // Show where robocopy put its copy, and whether the copy finished.
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(stagedPath.c_str(), GetFileExInfoStandard, &fad)) {
+        unsigned long long sz = ((unsigned long long)fad.nFileSizeHigh << 32) | (unsigned long long)fad.nFileSizeLow;
+        addLine(log, "Copied file: " + u16to8(stagedPath) + " (exists, " + std::to_string(sz) + " bytes)");
+    } else {
+        addLine(log, "Copied file: " + u16to8(stagedPath) + " (not there)");
     }
 
     // Remove our own leftover record, if the service did not.
