@@ -261,6 +261,62 @@ static void addLine(std::string& log, const std::string& s) {
     log += "\r\n";
 }
 
+// Pretty-prints a parsed JSON value with 2-space indent.
+static void jsonPrettyInto(const mini_json::Value& v, int depth, std::string& out) {
+    auto pad = [&](int d) { out.append((size_t)d * 2, ' '); };
+    switch (v.type) {
+        case mini_json::Value::Type::Null:
+            out += "null";
+            break;
+        case mini_json::Value::Type::Bool:
+            out += v.boolean ? "true" : "false";
+            break;
+        case mini_json::Value::Type::Number: {
+            char buf[64];
+            if (v.isInt) snprintf(buf, sizeof buf, "%lld", v.integer);
+            else snprintf(buf, sizeof buf, "%.15g", v.number);
+            out += buf;
+            break;
+        }
+        case mini_json::Value::Type::String:
+            out += "\"" + jsonEscape(v.string) + "\"";
+            break;
+        case mini_json::Value::Type::Array: {
+            if (v.array.empty()) {
+                out += "[]";
+                break;
+            }
+            out += "[\n";
+            for (size_t i = 0; i < v.array.size(); ++i) {
+                pad(depth + 1);
+                jsonPrettyInto(v.array[i], depth + 1, out);
+                if (i + 1 < v.array.size()) out += ",";
+                out += "\n";
+            }
+            pad(depth);
+            out += "]";
+            break;
+        }
+        case mini_json::Value::Type::Object: {
+            if (v.object.empty()) {
+                out += "{}";
+                break;
+            }
+            out += "{\n";
+            for (size_t i = 0; i < v.object.size(); ++i) {
+                pad(depth + 1);
+                out += "\"" + jsonEscape(v.object[i].first) + "\": ";
+                jsonPrettyInto(v.object[i].second, depth + 1, out);
+                if (i + 1 < v.object.size()) out += ",";
+                out += "\n";
+            }
+            pad(depth);
+            out += "}";
+            break;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- test worker
 
 struct TestResult {
@@ -450,6 +506,9 @@ static TestResult runTest(const std::string& chosenTarget) {
     std::string title, image, cmdLine, alertPath, alertTime, baitTime, baitAccess;
     long long alertPid = 0, alertCreated = 0;
     bool alertExited = false;
+    std::wstring alertFile;             // alert file on disk
+    mini_json::Value fullAlert;         // re-read copy, after ABA fills in its findings
+    bool haveFullAlert = false;
 
     for (int attempt = 0; attempt < 30 && !found; ++attempt) {
         Sleep(500);
@@ -467,6 +526,9 @@ static TestResult runTest(const std::string& chosenTarget) {
             if (pid != (long long)pi.dwProcessId) continue;
 
             found = true;
+            alertFile = f.path;
+            fullAlert = std::move(a);
+            haveFullAlert = true;
             alertPid = pid;
             alertCreated = jint(proc, "createTime", 0);
             alertExited = jbool(proc, "exited", false);
@@ -483,6 +545,20 @@ static TestResult runTest(const std::string& chosenTarget) {
                 baitAccess = jstr(hit, "access");
             }
             break;
+        }
+    }
+
+    // ABA fills in "autopsy" (what it found while the process was frozen)
+    // a moment after the alert goes out. Read the alert file again so the
+    // window shows that too, including anything the program copied or sent.
+    if (found && !alertFile.empty()) {
+        Sleep(1500);
+        std::string laterText;
+        if (readFileBytes(alertFile, laterText)) {
+            mini_json::Value later;
+            if (mini_json::parse(laterText, later, nullptr)) {
+                fullAlert = std::move(later);
+            }
         }
     }
 
@@ -506,6 +582,34 @@ static TestResult runTest(const std::string& chosenTarget) {
         addLine(log, "process : image=" + image + " exited=" + (alertExited ? "true" : "false") +
                          " access=" + baitAccess);
         if (!cmdLine.empty()) addLine(log, "command : " + cmdLine);
+        if (!alertFile.empty()) addLine(log, "alert   : " + u16to8(alertFile));
+
+        // Actions: what ABA did (freeze, kill, ...).
+        const mini_json::Value* actions = fullAlert.find("actions");
+        if (actions && actions->type == mini_json::Value::Type::Array && !actions->array.empty()) {
+            addLine(log, "actions :");
+            for (const auto& act : actions->array) {
+                if (act.type != mini_json::Value::Type::Object) continue;
+                std::string line = "  " + jstr(&act, "action") + " ok=" + (jbool(&act, "ok") ? "true" : "false");
+                std::string detail = jstr(&act, "detail");
+                if (!detail.empty()) line += " - " + detail;
+                addLine(log, line);
+            }
+        } else {
+            addLine(log, "actions : none recorded yet");
+        }
+
+        // Findings: what ABA found out while the process was frozen (files it
+        // opened, files it staged, what it sent, and so on).
+        const mini_json::Value* autopsy = fullAlert.find("autopsy");
+        addLine(log, "autopsy (what ABA found while it was frozen):");
+        if (autopsy && autopsy->type == mini_json::Value::Type::Object) {
+            std::string pretty;
+            jsonPrettyInto(*autopsy, 1, pretty);
+            addLine(log, pretty);
+        } else {
+            addLine(log, "  not filled in yet. Open the alert file above to see the latest copy.");
+        }
 
         if (alertTest) {
             res.passed = true;
@@ -526,8 +630,28 @@ static TestResult runTest(const std::string& chosenTarget) {
         }
     }
 
+    // Save the whole log to a text file so it can be opened and shared.
+    std::wstring logPath = tempDir() + L"ABA Any Test log.txt";
+    if (writeFileBytes(logPath, log)) {
+        addLine(log, "Log file: " + u16to8(logPath));
+    }
+
     finish();
     return res;
+}
+
+// Echoes the log to the console that started this program, when there is one.
+static void echoToConsole(const std::string& text) {
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    if (GetFileType(h) == FILE_TYPE_CHAR) {
+        std::wstring w = u8to16(text);
+        DWORD put = 0;
+        WriteConsoleW(h, w.c_str(), (DWORD)w.size(), &put, nullptr);
+    } else {
+        DWORD put = 0;
+        WriteFile(h, text.data(), (DWORD)text.size(), &put, nullptr);
+    }
 }
 
 // ---------------------------------------------------------------- GUI
@@ -1066,6 +1190,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             refreshBaits();
             if (r) {
                 SetWindowTextW(g.log, u8to16(r->log).c_str());
+                echoToConsole(r->log);
                 if (r->passed) {
                     setStatus(L"PASS - ABA marked the alert as a test.", STATUS_PASS);
                 } else {
@@ -1095,6 +1220,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
         LocalFree(argv);
         if (reader) return runReader(target);
     }
+
+    // When started from cmd or PowerShell, also print the log there.
+    AttachConsole(ATTACH_PARENT_PROCESS);
 
     SetProcessDPIAware();
 
