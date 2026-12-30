@@ -1,16 +1,24 @@
-// ABA Any Test - runs one harmless bait test on this PC and shows how ABA
-// marked the alert. Win32 GUI, no dependencies beyond the C++ standard library
-// and Windows.
+// ABA Any Test - runs one harmless bait test on this PC and shows the ABA
+// alert details and findings for it. Win32 GUI, no dependencies beyond the
+// C++ standard library and Windows.
 //
 // It does the same thing as `aba test`, without calling the aba command:
-//   1. Picks a planted bait from state.json (status ok, file with audit on).
+//   1. With administrator rights: picks a planted bait from state.json (status
+//      ok, file with audit on). Without administrator rights: the bait is
+//      picked by hand with the Select bait button.
 //   2. Copies itself to Temp as "aba-external test <random numbers>.exe".
-//   3. Starts that copy with --aba-external-reader: it waits 2 s, reads the
-//      bait, then stays alive so ABA can still read its start time.
-//   4. Writes pending-test.json for that copy (PID, exact process start
-//      FILETIME, the bait path, and the start time).
-//   5. Waits for the read, then finds the alert for that PID and shows
-//      whether ABA marked it as a test (`"test": true`).
+//   3. Starts that copy with --aba-external-reader: it waits 2 s, opens the
+//      bait with an attribute-only handle, then opens it for reading with
+//      FILE_COMPLETE_IF_OPLOCKED and reads it. That is the ghost-open bypass:
+//      ABA's instant guard does not pause the open and does not name the
+//      reader as the opener. The copy then stays alive and writes a report.
+//   4. With administrator rights: writes pending-test.json for that copy (PID,
+//      exact process start FILETIME, bait path, start time) so ABA marks the
+//      alert as a test.
+//   5. Waits for the alert (from the Security 4663 audit log, a short time
+//      after the read) and shows its details, actions and autopsy (what ABA
+//      found while the program was frozen). Without administrator rights the
+//      alert files cannot be read, so those details are not shown.
 
 #ifndef UNICODE
 #define UNICODE
@@ -32,8 +40,10 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <commdlg.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -53,6 +63,7 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
+#pragma comment(lib, "comdlg32.lib")
 
 // ---------------------------------------------------------------- helpers
 
@@ -140,11 +151,6 @@ static std::wstring tempDir() {
     return std::wstring(buf, n);
 }
 
-static std::wstring fileNameOf(const std::wstring& p) {
-    size_t slash = p.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? p : p.substr(slash + 1);
-}
-
 static std::string lowerAscii(std::string s) {
     for (char& c : s) {
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
@@ -227,20 +233,73 @@ static std::wstring randomNumbers() {
     return out;
 }
 
-// Reader mode of the temp copy: wait, run robocopy to copy the bait into a
-// staging folder (registering robocopy as the test reader first), read the
-// copied file, write a small report, stay alive.
+// NT open helpers: CreateFile cannot ask for FILE_COMPLETE_IF_OPLOCKED, and
+// the ghost-open path needs it.
+typedef LONG NT_STATUS;
+struct NT_USTR {
+    USHORT Length, MaximumLength;
+    PWSTR Buffer;
+};
+struct NT_OBJA {
+    ULONG Length;
+    HANDLE RootDirectory;
+    NT_USTR* ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+};
+struct NT_IOSB {
+    union {
+        NT_STATUS Status;
+        PVOID Pointer;
+    };
+    ULONG_PTR Information;
+};
+typedef NT_STATUS(NTAPI* NtCreateFileFn)(PHANDLE, ACCESS_MASK, NT_OBJA*, NT_IOSB*, PLARGE_INTEGER, ULONG,
+                                         ULONG, ULONG, ULONG, PVOID, ULONG);
+
+// ntOpen opens path with exact access and options. Returns INVALID_HANDLE_VALUE
+// on failure and puts the NTSTATUS in status (when not null).
+static HANDLE ntOpen(const std::wstring& path, DWORD access, DWORD options, NT_STATUS* status = nullptr) {
+    static NtCreateFileFn ntCreateFile = nullptr;
+    if (!ntCreateFile) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll) ntCreateFile = (NtCreateFileFn)GetProcAddress(ntdll, "NtCreateFile");
+    }
+    if (!ntCreateFile) {
+        if (status) *status = -1;
+        return INVALID_HANDLE_VALUE;
+    }
+    std::wstring nt = L"\\??\\" + path;
+    NT_USTR us{};
+    us.Buffer = &nt[0];
+    us.Length = (USHORT)(nt.size() * sizeof(wchar_t));
+    us.MaximumLength = (USHORT)((nt.size() + 1) * sizeof(wchar_t));
+    NT_OBJA oa{};
+    oa.Length = sizeof oa;
+    oa.ObjectName = &us;
+    oa.Attributes = 0x40; // OBJ_CASE_INSENSITIVE
+    NT_IOSB iosb{};
+    HANDLE h = INVALID_HANDLE_VALUE;
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const DWORD opts = options | 0x40 /* FILE_NON_DIRECTORY_FILE */ | 0x20 /* FILE_SYNCHRONOUS_IO_NONALERT */;
+    NT_STATUS st = ntCreateFile(&h, access | SYNCHRONIZE, &oa, &iosb, nullptr, FILE_ATTRIBUTE_NORMAL, share,
+                                1 /* FILE_OPEN */, opts, nullptr, 0);
+    if (status) *status = st;
+    if (st < 0 || h == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    return h;
+}
+
+// Reader mode of the temp copy: wait, then read the bait the way the
+// ghost-open bypass does. Keep an attribute-only handle open, then open the
+// bait for reading with FILE_COMPLETE_IF_OPLOCKED so Windows does not pause
+// the open. Read the bait, write a small report, stay alive.
 static int runReader(const std::wstring& target) {
     Sleep(2000);
 
-    size_t slash = target.find_last_of(L"\\/");
-    std::wstring srcDir = slash == std::wstring::npos ? L"." : target.substr(0, slash);
-    std::wstring fileName = slash == std::wstring::npos ? target : target.substr(slash + 1);
     std::wstring stageDir = tempDir() + L"aba-test-copy";
-    std::wstring copied = stageDir + L"\\" + fileName;
     std::wstring reportPath = stageDir + L"\\aba-test-result.txt";
     CreateDirectoryW(stageDir.c_str(), nullptr);
-    DeleteFileW(copied.c_str()); // remove a copy from an earlier run
     DeleteFileW(reportPath.c_str());
 
     std::string rep;
@@ -248,72 +307,38 @@ static int runReader(const std::wstring& target) {
         rep += s;
         rep += "\r\n";
     };
+    auto statusText = [](NT_STATUS st) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "0x%08lX", (unsigned long)st);
+        return std::string(buf);
+    };
 
-    wchar_t sysDir[MAX_PATH];
-    UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
-    std::wstring robocopy = (n > 0 && n < MAX_PATH ? std::wstring(sysDir, n) : std::wstring(L"C:\\Windows\\System32")) +
-                            L"\\robocopy.exe";
-    std::wstring cmd = L"\"" + robocopy + L"\" \"" + srcDir + L"\" \"" + stageDir + L"\" \"" + fileName +
-                       L"\" /R:0 /W:0 /NJH /NJS /NP /NFL /NDL";
-    std::vector<wchar_t> mutableCmd(cmd.begin(), cmd.end());
-    mutableCmd.push_back(L'\0');
+    // 1. An attribute-only handle. It reads no data, and ABA's guard sees this
+    //    program as a holder of the file.
+    NT_STATUS st = 0;
+    HANDLE attr = ntOpen(target, 0x80 /* FILE_READ_ATTRIBUTES */, 0, &st);
+    line(std::string("attribute handle: ") + (attr != INVALID_HANDLE_VALUE ? "opened" : ("failed, status " + statusText(st))));
 
-    STARTUPINFOW si{};
-    si.cb = sizeof si;
-    PROCESS_INFORMATION pi{};
-    // Start robocopy suspended, so pending-test.json names robocopy (the
-    // process that opens the bait) before robocopy reads anything.
-    if (CreateProcessW(robocopy.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE,
-                       CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
-        FILETIME cft{}, eft{}, kft{}, uft{};
-        unsigned long long created = 0;
-        if (GetProcessTimes(pi.hProcess, &cft, &eft, &kft, &uft)) created = fileTimeToU64(cft);
-        char pids[32];
-        snprintf(pids, sizeof pids, "%lu", (unsigned long)pi.dwProcessId);
-        if (created != 0) {
-            FILETIME nowFt{};
-            GetSystemTimePreciseAsFileTime(&nowFt);
-            std::string since = fileTimeToIso(u64ToFileTime(fileTimeToU64(nowFt) - 10000000ULL));
-            std::string rec = "{\"pid\":" + std::string(pids) + ",\"nonce\":\"" + pids +
-                              "\",\"since\":\"" + since + "\",\"created\":" + std::to_string(created) +
-                              ",\"target\":\"" + jsonEscape(u16to8(target)) + "\"}";
-            if (!writeFileBytes(programDataDir() + L"\\pending-test.json", rec))
-                line("could not write pending-test.json (error " + std::to_string(GetLastError()) + ")");
-        }
-        ResumeThread(pi.hThread);
-        WaitForSingleObject(pi.hProcess, 5000);
-        DWORD code = 0;
-        GetExitCodeProcess(pi.hProcess, &code);
-        line("robocopy pid: " + std::string(pids));
-        line("robocopy start time: " + std::to_string(created));
-        line("robocopy exit code: " + std::to_string((unsigned long)code));
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    } else {
-        line("robocopy did not start (error " + std::to_string(GetLastError()) + ")");
-    }
+    // 2. Let ABA's guard arm again while this program holds the file. Its
+    //    "before" list then has this program's PID, so the guard will not
+    //    treat it as a new holder afterwards.
+    Sleep(600);
 
-    // Read the copied file.
+    // 3. Open for reading and ask Windows not to pause the open (ghost open).
+    HANDLE rd = ntOpen(target, 0x1 /* FILE_READ_DATA */, 0x100 /* FILE_COMPLETE_IF_OPLOCKED */, &st);
+    line(std::string("ghost read open: ") + (rd != INVALID_HANDLE_VALUE ? "opened" : ("failed, status " + statusText(st))));
+
     DWORD got = 0;
-    bool opened = false;
-    HANDLE h = CreateFileW(copied.c_str(), GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
+    bool readOk = false;
+    if (rd != INVALID_HANDLE_VALUE) {
         char buf[512];
-        opened = ReadFile(h, buf, sizeof buf, &got, nullptr) != FALSE;
-        CloseHandle(h);
+        readOk = ReadFile(rd, buf, sizeof buf, &got, nullptr) != FALSE;
+        CloseHandle(rd);
     }
-    line("copied file: " + u16to8(copied));
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (GetFileAttributesExW(copied.c_str(), GetFileExInfoStandard, &fad)) {
-        unsigned long long sz = ((unsigned long long)fad.nFileSizeHigh << 32) | (unsigned long long)fad.nFileSizeLow;
-        line("copied file exists: yes (" + std::to_string(sz) + " bytes)");
-    } else {
-        line("copied file exists: no");
-    }
-    line(std::string("reader opened the copied file: ") + (opened ? "yes" : "no"));
+    if (attr != INVALID_HANDLE_VALUE) CloseHandle(attr);
+
     line("reader read: " + std::to_string((unsigned long)got) + " bytes");
+    line(std::string("read succeeded: ") + (readOk ? "yes" : "no"));
     writeFileBytes(reportPath, rep);
 
     Sleep(60000);
@@ -343,11 +368,74 @@ static void addLine(std::string& log, const std::string& s) {
     log += "\r\n";
 }
 
+// Pretty-prints a parsed JSON value with 2-space indent.
+static void jsonPrettyInto(const mini_json::Value& v, int depth, std::string& out) {
+    auto pad = [&](int d) { out.append((size_t)d * 2, ' '); };
+    switch (v.type) {
+        case mini_json::Value::Type::Null:
+            out += "null";
+            break;
+        case mini_json::Value::Type::Bool:
+            out += v.boolean ? "true" : "false";
+            break;
+        case mini_json::Value::Type::Number: {
+            char buf[64];
+            if (v.isInt) snprintf(buf, sizeof buf, "%lld", v.integer);
+            else snprintf(buf, sizeof buf, "%.15g", v.number);
+            out += buf;
+            break;
+        }
+        case mini_json::Value::Type::String:
+            out += "\"" + jsonEscape(v.string) + "\"";
+            break;
+        case mini_json::Value::Type::Array: {
+            if (v.array.empty()) {
+                out += "[]";
+                break;
+            }
+            out += "[\n";
+            for (size_t i = 0; i < v.array.size(); ++i) {
+                pad(depth + 1);
+                jsonPrettyInto(v.array[i], depth + 1, out);
+                if (i + 1 < v.array.size()) out += ",";
+                out += "\n";
+            }
+            pad(depth);
+            out += "]";
+            break;
+        }
+        case mini_json::Value::Type::Object: {
+            if (v.object.empty()) {
+                out += "{}";
+                break;
+            }
+            out += "{\n";
+            for (size_t i = 0; i < v.object.size(); ++i) {
+                pad(depth + 1);
+                out += "\"" + jsonEscape(v.object[i].first) + "\": ";
+                jsonPrettyInto(v.object[i].second, depth + 1, out);
+                if (i + 1 < v.object.size()) out += ",";
+                out += "\n";
+            }
+            pad(depth);
+            out += "}";
+            break;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- test worker
+
+static const int STATUS_IDLE = 0;
+static const int STATUS_RUN = 1;
+static const int STATUS_PASS = 2;
+static const int STATUS_FAIL = 3;
 
 struct TestResult {
     bool passed = false;
     std::string log;
+    std::wstring statusText;
+    int statusKind = STATUS_IDLE;
 };
 
 struct AlertFile {
@@ -427,7 +515,7 @@ static bool collectBaits(const mini_json::Value& state, std::vector<BaitChoice>&
     return true;
 }
 
-static TestResult runTest(const std::string& chosenTarget) {
+static TestResult runTest(const std::string& chosenTarget, bool dataAccessOk) {
     TestResult res;
     std::string& log = res.log;
     res.passed = false;
@@ -435,48 +523,19 @@ static TestResult runTest(const std::string& chosenTarget) {
     std::wstring dataDir = programDataDir();
     addLine(log, "Data folder: " + u16to8(dataDir));
 
-    // The app must be able to read and write the FileAccessMonitor folder.
-    {
-        std::wstring probe = dataDir + L"\\aba-any-test-probe.tmp";
-        HANDLE ph = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-        if (ph == INVALID_HANDLE_VALUE) {
-            addLine(log, "FAIL: this app needs access to the FileAccessMonitor folder to run.");
-            addLine(log, "Could not write to " + u16to8(dataDir) + " (error " + std::to_string(GetLastError()) + ").");
-            addLine(log, "Run this app as administrator, or give your user access to that folder.");
-            return res;
-        }
-        CloseHandle(ph);
-    }
-
-    std::string stateText;
-    if (!readFileBytes(dataDir + L"\\state.json", stateText)) {
-        addLine(log, "FAIL: this app needs access to the FileAccessMonitor folder to run.");
-        addLine(log, "Could not read " + u16to8(dataDir) + "\\state.json (error " + std::to_string(GetLastError()) + ").");
-        addLine(log, "Check that ABA is installed and running, and that your user can read that folder.");
-        return res;
-    }
-    mini_json::Value state;
-    std::string jerr;
-    if (!mini_json::parse(stateText, state, &jerr)) {
-        addLine(log, "FAIL: state.json did not parse: " + jerr);
-        return res;
-    }
-
-    std::string target = chosenTarget, why;
+    const std::string& target = chosenTarget;
     if (target.empty()) {
-        std::vector<BaitChoice> list;
-        if (!collectBaits(state, list, why)) {
-            addLine(log, "FAIL: " + why + ".");
-            return res;
-        }
-        target = list[0].path;
+        addLine(log, "FAIL: no bait was selected.");
+        res.statusText = L"FAIL - select a bait first.";
+        res.statusKind = STATUS_FAIL;
+        return res;
     }
     addLine(log, "Bait selected: " + target);
 
     // Copy this program to Temp as "aba-external test <numbers>.exe" and run
-    // that copy as the reader. It waits 2 s, reads the bait, then stays alive
-    // so ABA can still read its start time when it handles the read.
+    // that copy as the reader. It waits 2 s, opens the bait the ghost-open
+    // way, reads it, then stays alive so ABA can still identify it when it
+    // handles the read.
     std::wstring selfPath = selfExePath();
     std::wstring readerPath = tempDir() + L"aba-external test " + randomNumbers() + L".exe";
     if (selfPath.empty() || !CopyFileW(selfPath.c_str(), readerPath.c_str(), TRUE)) {
@@ -506,34 +565,65 @@ static TestResult runTest(const std::string& chosenTarget) {
     };
 
     addLine(log, "Reader: " + u16to8(readerPath) + ", pid " + std::to_string((unsigned long)pi.dwProcessId));
-    std::wstring stagedDir = tempDir() + L"aba-test-copy";
-    std::wstring stagedPath = stagedDir + L"\\" + fileNameOf(u8to16(target));
-    std::wstring reportPath = stagedDir + L"\\aba-test-result.txt";
-    DeleteFileW(stagedPath.c_str());
+
+    std::wstring stageDir = tempDir() + L"aba-test-copy";
+    std::wstring reportPath = stageDir + L"\\aba-test-result.txt";
     DeleteFileW(reportPath.c_str());
-    addLine(log, "The reader runs robocopy to copy the bait to " + u16to8(stagedPath) + ", then reads the copy.");
-    addLine(log, "ABA freezes robocopy the moment it opens the bait and then kills it, so robocopy may not get to write the copy.");
-    addLine(log, "Robocopy is registered as the test process in pending-test.json before it reads the bait.");
+
+    FILETIME runStartFt{};
+    GetSystemTimePreciseAsFileTime(&runStartFt);
+    std::string sinceIso = fileTimeToIso(u64ToFileTime(fileTimeToU64(runStartFt) - 10000000ULL));
 
     std::wstring testFile = dataDir + L"\\pending-test.json";
     std::wstring alertsDir = dataDir + L"\\alerts";
 
     // Alert files already there before this run are not looked at.
     std::vector<std::string> oldAlerts;
-    for (const AlertFile& f : listAlerts(alertsDir)) oldAlerts.push_back(lowerAscii(u16to8(f.path)));
 
-    FILETIME runStartFt{};
-    GetSystemTimePreciseAsFileTime(&runStartFt);
-    std::string runStartIso = fileTimeToIso(runStartFt);
+    unsigned long long created = 0;
+    {
+        FILETIME cft{}, eft{}, kft{}, uft{};
+        if (GetProcessTimes(pi.hProcess, &cft, &eft, &kft, &uft)) created = fileTimeToU64(cft);
+    }
 
-    // Wait for the read (about 2 s) and for ABA to handle it, up to 15 s.
+    if (dataAccessOk) {
+        for (const AlertFile& f : listAlerts(alertsDir)) oldAlerts.push_back(lowerAscii(u16to8(f.path)));
+
+        // Register the reader as the test process before it reads the bait,
+        // so ABA marks the alert as a test.
+        char pids[32];
+        snprintf(pids, sizeof pids, "%lu", (unsigned long)pi.dwProcessId);
+        if (created != 0) {
+            std::string rec = "{\"pid\":" + std::string(pids) + ",\"nonce\":\"" + pids +
+                              "\",\"since\":\"" + sinceIso + "\",\"created\":" + std::to_string(created) +
+                              ",\"target\":\"" + jsonEscape(target) + "\"}";
+            if (!writeFileBytes(testFile, rec))
+                addLine(log, "Note: could not write pending-test.json (error " + std::to_string(GetLastError()) + ").");
+        }
+        addLine(log, "The reader is registered in pending-test.json, so ABA will mark the alert as a test.");
+    } else {
+        addLine(log, "Not running as administrator: the FileAccessMonitor folder cannot be read.");
+        addLine(log, "pending-test.json cannot be written (ABA may mark the alert as a real alert),");
+        addLine(log, "and alert files cannot be read, so the alert details and findings are not shown.");
+    }
+
+    addLine(log, "The reader holds an attribute-only handle on the bait, then opens it for reading with");
+    addLine(log, "FILE_COMPLETE_IF_OPLOCKED. That is the ghost-open bypass: ABA's instant guard does not");
+    addLine(log, "pause the open and does not name the reader as the opener. The read is not frozen first.");
+    addLine(log, "Windows still writes the read to the Security log (4663), so ABA alerts a short time later.");
+
+    // Wait for the read (about 2 s) and for ABA to alert about it (from the
+    // Security 4663 audit log), up to 15 s. Without access to the alert
+    // files, there is nothing to read: only the reader's report is shown.
     bool found = false;
     bool alertTest = false;
     std::string title, image, cmdLine, alertPath, alertTime, baitTime, baitAccess;
     long long alertPid = 0, alertCreated = 0;
     bool alertExited = false;
+    std::wstring alertFile;
+    mini_json::Value fullAlert;
 
-    for (int attempt = 0; attempt < 30 && !found; ++attempt) {
+    for (int attempt = 0; attempt < 30 && !found && dataAccessOk; ++attempt) {
         Sleep(500);
         std::vector<AlertFile> files = listAlerts(alertsDir);
         size_t checked = 0;
@@ -564,6 +654,8 @@ static TestResult runTest(const std::string& chosenTarget) {
             if (!hit) continue;
 
             found = true;
+            alertFile = f.path;
+            fullAlert = a;
             alertPid = jint(proc, "pid", 0);
             alertCreated = jint(proc, "createTime", 0);
             alertExited = jbool(proc, "exited", false);
@@ -579,12 +671,30 @@ static TestResult runTest(const std::string& chosenTarget) {
         }
     }
 
-    if (!found) {
+    // ABA fills in "autopsy" (what it found while the process was frozen)
+    // a moment after the alert goes out. Read the alert file again so the
+    // window shows that too, including anything the program copied or sent.
+    if (found && !alertFile.empty()) {
+        Sleep(1500);
+        std::string laterText;
+        if (readFileBytes(alertFile, laterText)) {
+            mini_json::Value later;
+            if (mini_json::parse(laterText, later, nullptr)) {
+                fullAlert = std::move(later);
+            }
+        }
+    }
+
+    if (!dataAccessOk) {
+        // No alert files to read (not running as administrator): the log
+        // already says so. The reader's report below shows what happened.
+    } else if (!found) {
         addLine(log, "FAIL: no alert was found for the bait " + target + ".");
         addLine(log, "Check that the ABA service is running and the bait is still planted.");
     } else {
         addLine(log, "title   : " + title);
         addLine(log, "test    : " + std::string(alertTest ? "true" : "false"));
+        addLine(log, "instant : " + std::string(jbool(&fullAlert, "instant", false) ? "yes (frozen in the open)" : "no (caught from the audit log)"));
         addLine(log, "pid     : alert=" + std::to_string(alertPid));
         addLine(log, "created : alert=" + std::to_string(alertCreated));
         addLine(log, "path    : alert=" + alertPath);
@@ -593,6 +703,34 @@ static TestResult runTest(const std::string& chosenTarget) {
         addLine(log, "process : image=" + image + " exited=" + (alertExited ? "true" : "false") +
                          " access=" + baitAccess);
         if (!cmdLine.empty()) addLine(log, "command : " + cmdLine);
+        addLine(log, "alert   : " + u16to8(alertFile));
+
+        // Actions: what ABA did (freeze, kill, ...).
+        const mini_json::Value* actions = fullAlert.find("actions");
+        if (actions && actions->type == mini_json::Value::Type::Array && !actions->array.empty()) {
+            addLine(log, "actions :");
+            for (const auto& act : actions->array) {
+                if (act.type != mini_json::Value::Type::Object) continue;
+                std::string line = "  " + jstr(&act, "action") + " ok=" + (jbool(&act, "ok") ? "true" : "false");
+                std::string detail = jstr(&act, "detail");
+                if (!detail.empty()) line += " - " + detail;
+                addLine(log, line);
+            }
+        } else {
+            addLine(log, "actions : none recorded yet");
+        }
+
+        // Findings: what ABA found out while the process was frozen (files it
+        // opened, files it staged, what it sent, and so on).
+        const mini_json::Value* autopsy = fullAlert.find("autopsy");
+        addLine(log, "autopsy (what ABA found while it was frozen):");
+        if (autopsy && autopsy->type == mini_json::Value::Type::Object) {
+            std::string pretty;
+            jsonPrettyInto(*autopsy, 1, pretty);
+            addLine(log, pretty);
+        } else {
+            addLine(log, "  not filled in yet. Open the alert file above to see the latest copy.");
+        }
 
         if (alertTest) {
             res.passed = true;
@@ -602,8 +740,8 @@ static TestResult runTest(const std::string& chosenTarget) {
         }
     }
 
-    // Show the reader's report: what robocopy did, and whether the reader
-    // opened the copied file.
+    // Show the reader's report: whether the ghost open worked, and how much
+    // of the bait the reader read.
     std::string report;
     for (int i = 0; i < 40; ++i) {
         report.clear();
@@ -613,6 +751,7 @@ static TestResult runTest(const std::string& chosenTarget) {
     addLine(log, "Reader report (" + u16to8(reportPath) + "):");
     if (report.empty()) {
         addLine(log, "  no report from the reader");
+        addLine(log, "  ABA's instant freeze may have held it in the open before it could read.");
     } else {
         size_t start = 0;
         while (start < report.size()) {
@@ -624,43 +763,44 @@ static TestResult runTest(const std::string& chosenTarget) {
         }
     }
 
-    // Show the start of the copied file (the text robocopy copied).
-    std::string copiedText;
-    if (readFileBytes(stagedPath, copiedText)) {
-        addLine(log, "Copied file content (" + u16to8(stagedPath) + ", " + std::to_string(copiedText.size()) + " bytes):");
-        size_t limit = copiedText.size() > 512 ? 512 : copiedText.size();
-        std::string cur;
-        auto flush = [&]() {
-            addLine(log, "  " + cur);
-            cur.clear();
-        };
-        for (size_t i = 0; i < limit; ++i) {
-            unsigned char c = (unsigned char)copiedText[i];
-            if (c == '\r') continue;
-            if (c == '\n') {
-                flush();
-                continue;
-            }
-            if (c < 0x20 && c != '\t') c = '.';
-            cur += (char)c;
-        }
-        if (!cur.empty()) flush();
-        if (copiedText.size() > limit) addLine(log, "  ... (shortened)");
-    } else {
-        addLine(log, "Copied file content: cannot read " + u16to8(stagedPath));
-        addLine(log, "There is no copy to read: ABA froze robocopy when it opened the bait and killed it (exit code 241 = 0xF1).");
-        addLine(log, "The frozen robocopy never wrote the file. This is ABA stopping the test process, not a copy error.");
-    }
+    unsigned long long gotBytes = 0;
+    size_t gotPos = report.find("reader read: ");
+    if (gotPos != std::string::npos) gotBytes = strtoull(report.c_str() + gotPos + 13, nullptr, 10);
 
-    // Remove our own leftover record, if the service did not.
-    std::string leftText;
-    if (readFileBytes(testFile, leftText)) {
-        mini_json::Value left;
-        if (mini_json::parse(leftText, left, nullptr) &&
-            samePath(jstr(&left, "target"), target) &&
-            jstr(&left, "since") >= runStartIso) {
-            deleteFile(testFile);
+    if (dataAccessOk) {
+        // Remove our own leftover record, if the service did not.
+        std::string leftText;
+        if (readFileBytes(testFile, leftText)) {
+            mini_json::Value left;
+            if (mini_json::parse(leftText, left, nullptr) &&
+                jint(&left, "pid", -1) == (long long)pi.dwProcessId &&
+                jint(&left, "created", -1) == (long long)created) {
+                deleteFile(testFile);
+            }
         }
+        if (gotBytes > 0) {
+            addLine(log, "The reader read " + std::to_string(gotBytes) + " bytes through the ghost open before ABA alerted.");
+        }
+        if (found && alertTest) {
+            res.statusText = L"PASS - ABA marked the alert as a test.";
+            res.statusKind = STATUS_PASS;
+        } else if (found) {
+            res.statusText = L"FAIL - ABA marked the alert as an ordinary alert.";
+            res.statusKind = STATUS_FAIL;
+        } else {
+            res.statusText = L"FAIL - no alert was found for the bait.";
+            res.statusKind = STATUS_FAIL;
+        }
+    } else {
+        res.passed = gotBytes > 0;
+        if (gotBytes > 0) {
+            addLine(log, "The reader read " + std::to_string(gotBytes) + " bytes through the ghost open.");
+            res.statusText = L"Finished without administrator. Run as administrator to see the alert details.";
+        } else {
+            addLine(log, "The reader did not report a completed read.");
+            res.statusText = L"Finished without administrator. The reader did not finish the read.";
+        }
+        res.statusKind = STATUS_IDLE;
     }
 
     finish();
@@ -675,11 +815,7 @@ static const int IDC_COPY = 102;
 static const int IDC_STATUS = 103;
 static const int IDC_LOG = 104;
 static const int IDC_COMBO = 108;
-
-static const int STATUS_IDLE = 0;
-static const int STATUS_RUN = 1;
-static const int STATUS_PASS = 2;
-static const int STATUS_FAIL = 3;
+static const int IDC_BROWSE = 109;
 
 static const COLORREF C_BG = RGB(15, 20, 27);
 static const COLORREF C_LINE = RGB(34, 44, 60);
@@ -704,6 +840,9 @@ struct UI {
     HWND log = nullptr;
     HWND runBtn = nullptr;
     HWND copyBtn = nullptr;
+    HWND browseBtn = nullptr;
+    bool dataAccess = false;      // can read and write the FileAccessMonitor folder
+    std::wstring manualBait;      // bait chosen by hand (no administrator)
     HFONT fTitle = nullptr;
     HFONT fSub = nullptr;
     HFONT fLabel = nullptr;
@@ -716,8 +855,10 @@ struct UI {
     std::wstring statusText = L"Ready. Pick a bait, then click Run test.";
     bool hoverRun = false;
     bool hoverCopy = false;
+    bool hoverBrowse = false;
     WNDPROC runProc = nullptr;
     WNDPROC copyProc = nullptr;
+    WNDPROC browseProc = nullptr;
     double scale = 1.0;
     bool running = false;
     std::thread worker;
@@ -745,7 +886,9 @@ static void layoutControls() {
     auto S = [](int v) -> int { return (int)(v * g.scale + 0.5); };
 
     int m = S(24);
-    MoveWindow(g.combo, m, S(132), W - 2 * m, S(236), TRUE);
+    int browseW = S(150), gap = S(10);
+    MoveWindow(g.combo, m, S(132), W - 2 * m - browseW - gap, S(236), TRUE);
+    if (g.browseBtn) MoveWindow(g.browseBtn, W - m - browseW, S(132), browseW, S(32), TRUE);
 
     int bh = S(38), bw = S(150), cw = S(118);
     int btnY = H - m - bh;
@@ -806,9 +949,9 @@ static bool checkDataAccess(const std::wstring& dataDir, std::wstring& why) {
     return true;
 }
 
-// Fills the bait list from state.json. Keeps the current choice if it is
-// still there; otherwise selects the best one (the same pick `aba test`
-// would make).
+// Fills the bait list from state.json when the app can read the data folder.
+// Without that access (no administrator), the bait is chosen by hand with
+// the Select bait button.
 static void refreshBaits() {
     if (!g.combo) return;
     std::string keepPath;
@@ -818,56 +961,106 @@ static void refreshBaits() {
     g.choices.clear();
     SendMessageW(g.combo, CB_RESETCONTENT, 0, 0);
 
-    // Check folder access first, before looking for baits.
     std::wstring dataDir = programDataDir();
     std::wstring accessWhy;
-    if (!checkDataAccess(dataDir, accessWhy)) {
-        if (g.runBtn) EnableWindow(g.runBtn, FALSE);
-        EnableWindow(g.combo, FALSE);
-        setStatus(accessWhy.c_str(), STATUS_FAIL);
-        InvalidateRect(g.combo, nullptr, TRUE);
-        return;
-    }
+    g.dataAccess = checkDataAccess(dataDir, accessWhy);
 
-    std::string stateText;
-    bool stateOk = readFileBytes(dataDir + L"\\state.json", stateText);
-    if (stateOk) {
-        mini_json::Value state;
-        if (mini_json::parse(stateText, state, nullptr)) {
-            std::vector<BaitChoice> list;
-            std::string why;
-            if (collectBaits(state, list, why)) {
-                for (const BaitChoice& b : list) {
-                    BaitItem item;
-                    item.path = b.path;
-                    item.text = b.id + "  |  " + b.path;
-                    g.choices.push_back(item);
+    if (g.dataAccess) {
+        std::string stateText;
+        bool stateOk = readFileBytes(dataDir + L"\\state.json", stateText);
+        if (stateOk) {
+            mini_json::Value state;
+            if (mini_json::parse(stateText, state, nullptr)) {
+                std::vector<BaitChoice> list;
+                std::string why;
+                if (collectBaits(state, list, why)) {
+                    for (const BaitChoice& b : list) {
+                        BaitItem item;
+                        item.path = b.path;
+                        item.text = b.id + "  |  " + b.path;
+                        g.choices.push_back(item);
+                    }
                 }
             }
         }
-    }
 
-    int select = 0;
-    for (size_t i = 0; i < g.choices.size(); ++i) {
-        std::wstring item = u8to16(g.choices[i].text);
-        SendMessageW(g.combo, CB_ADDSTRING, 0, (LPARAM)item.c_str());
-        if (!keepPath.empty() && samePath(g.choices[i].path, keepPath)) select = (int)i;
-    }
-    if (!g.choices.empty()) {
-        SendMessageW(g.combo, CB_SETCURSEL, (WPARAM)select, 0);
-        EnableWindow(g.combo, TRUE);
-        if (g.runBtn) EnableWindow(g.runBtn, TRUE);
-        if (g.statusKind == STATUS_FAIL) {
-            setStatus(L"Ready. Pick a bait, then click Run test.", STATUS_IDLE);
+        int select = 0;
+        for (size_t i = 0; i < g.choices.size(); ++i) {
+            std::wstring item = u8to16(g.choices[i].text);
+            SendMessageW(g.combo, CB_ADDSTRING, 0, (LPARAM)item.c_str());
+            if (!keepPath.empty() && samePath(g.choices[i].path, keepPath)) select = (int)i;
+        }
+        if (!g.choices.empty()) {
+            SendMessageW(g.combo, CB_SETCURSEL, (WPARAM)select, 0);
+            EnableWindow(g.combo, TRUE);
+            if (g.runBtn) EnableWindow(g.runBtn, TRUE);
+            if (g.browseBtn) EnableWindow(g.browseBtn, TRUE);
+            if (g.statusKind == STATUS_FAIL) {
+                setStatus(L"Ready. Pick a bait, then click Run test.", STATUS_IDLE);
+            }
+        } else {
+            EnableWindow(g.combo, FALSE);
+            if (g.runBtn) EnableWindow(g.runBtn, FALSE);
+            if (g.browseBtn) EnableWindow(g.browseBtn, TRUE);
+            if (!stateOk) {
+                setStatus(L"Cannot read state.json. Use Select bait to pick a bait by hand.", STATUS_FAIL);
+            } else {
+                setStatus(L"No active bait found. Use Select bait to pick a bait by hand.", STATUS_FAIL);
+            }
         }
     } else {
+        // No administrator: the data folder is not readable, so the bait must
+        // be picked by hand.
+        BaitItem item;
+        item.path = u16to8(g.manualBait);
+        item.text = g.manualBait.empty() ? std::string("(no bait selected - click Select bait)")
+                                         : "manual  |  " + item.path;
+        g.choices.push_back(item);
+        std::wstring w = u8to16(item.text);
+        SendMessageW(g.combo, CB_ADDSTRING, 0, (LPARAM)w.c_str());
+        SendMessageW(g.combo, CB_SETCURSEL, 0, 0);
         EnableWindow(g.combo, FALSE);
-        if (g.runBtn) EnableWindow(g.runBtn, FALSE);
-        if (!stateOk) {
-            setStatus(L"This app needs access to the FileAccessMonitor folder to run.", STATUS_FAIL);
+        if (g.browseBtn) EnableWindow(g.browseBtn, TRUE);
+        if (g.runBtn) EnableWindow(g.runBtn, g.manualBait.empty() ? FALSE : TRUE);
+        if (g.manualBait.empty()) {
+            setStatus(L"Not running as administrator. Click Select bait to pick a bait file.", STATUS_IDLE);
         } else {
-            setStatus(L"No active bait found. Check that ABA is installed and running.", STATUS_FAIL);
+            setStatus(L"Not running as administrator. Click Run test to start.", STATUS_IDLE);
         }
+    }
+    InvalidateRect(g.combo, nullptr, TRUE);
+}
+
+// Lets the user pick any bait file by hand (also works without administrator).
+static void browseBait() {
+    if (g.running || !g.hwnd) return;
+    wchar_t file[MAX_PATH * 4] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g.hwnd;
+    ofn.lpstrFilter = L"All files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = (DWORD)(sizeof file / sizeof file[0]);
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    ofn.lpstrTitle = L"Select a bait file to test";
+    if (!GetOpenFileNameW(&ofn)) return;
+    g.manualBait = file;
+    if (g.dataAccess) {
+        // Administrator: show the picked file instead of the state.json list.
+        BaitItem item;
+        item.path = u16to8(g.manualBait);
+        item.text = "manual  |  " + item.path;
+        g.choices.clear();
+        SendMessageW(g.combo, CB_RESETCONTENT, 0, 0);
+        g.choices.push_back(item);
+        std::wstring w = u8to16(item.text);
+        SendMessageW(g.combo, CB_ADDSTRING, 0, (LPARAM)w.c_str());
+        SendMessageW(g.combo, CB_SETCURSEL, 0, 0);
+        EnableWindow(g.combo, TRUE);
+        if (g.runBtn) EnableWindow(g.runBtn, TRUE);
+        setStatus(L"Bait selected by hand. Click Run test to start.", STATUS_IDLE);
+    } else {
+        refreshBaits();
     }
     InvalidateRect(g.combo, nullptr, TRUE);
 }
@@ -877,29 +1070,33 @@ static void startTest() {
     std::string target;
     int sel = (int)SendMessageW(g.combo, CB_GETCURSEL, 0, 0);
     if (sel >= 0 && sel < (int)g.choices.size()) target = g.choices[sel].path;
+    if (target.empty()) target = u16to8(g.manualBait);
+    if (target.empty()) return;
 
     g.running = true;
     EnableWindow(g.runBtn, FALSE);
     EnableWindow(g.copyBtn, FALSE);
+    EnableWindow(g.browseBtn, FALSE);
     EnableWindow(g.combo, FALSE);
     setStatus(L"Running the test. This takes about 15 seconds...", STATUS_RUN);
     SetWindowTextW(g.log, L"Preparing the test...\r\n");
     InvalidateRect(g.runBtn, nullptr, TRUE);
     InvalidateRect(g.copyBtn, nullptr, TRUE);
+    InvalidateRect(g.browseBtn, nullptr, TRUE);
     if (g.worker.joinable()) g.worker.join();
     HWND hwnd = g.hwnd;
-    g.worker = std::thread([hwnd, target]() {
-        TestResult* r = new TestResult(runTest(target));
+    bool access = g.dataAccess;
+    g.worker = std::thread([hwnd, target, access]() {
+        TestResult* r = new TestResult(runTest(target, access));
         PostMessageW(hwnd, WM_APP_DONE, r->passed ? 1 : 0, (LPARAM)r);
     });
 }
 
-// Draws the pressed/hover state of the two owner-drawn buttons.
+// Draws the pressed/hover state of the owner-drawn buttons.
 static LRESULT CALLBACK hoverProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) {
-    bool primary = (h == g.runBtn);
-    WNDPROC old = primary ? g.runProc : g.copyProc;
+    WNDPROC old = (h == g.runBtn) ? g.runProc : (h == g.browseBtn) ? g.browseProc : g.copyProc;
+    bool& hv = (h == g.runBtn) ? g.hoverRun : (h == g.browseBtn) ? g.hoverBrowse : g.hoverCopy;
     if (msg == WM_MOUSEMOVE) {
-        bool& hv = primary ? g.hoverRun : g.hoverCopy;
         if (!hv) {
             hv = true;
             TRACKMOUSEEVENT tme{sizeof tme, TME_LEAVE, h, 0};
@@ -907,7 +1104,6 @@ static LRESULT CALLBACK hoverProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam
             InvalidateRect(h, nullptr, TRUE);
         }
     } else if (msg == WM_MOUSELEAVE) {
-        bool& hv = primary ? g.hoverRun : g.hoverCopy;
         if (hv) {
             hv = false;
             InvalidateRect(h, nullptr, TRUE);
@@ -963,7 +1159,7 @@ static void paintWindow(HWND hwnd, HDC dc) {
     SelectObject(mem, g.fSub);
     SetTextColor(mem, C_MUTED);
     RECT sr{m + S(58), S(48), rc.right - m, S(72)};
-    DrawTextW(mem, L"Runs one harmless bait test, then shows how ABA marked the alert.",
+    DrawTextW(mem, L"Runs one harmless bait test and shows the ABA alert details and findings.",
               -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // Divider.
@@ -1037,7 +1233,7 @@ static void drawOwnerButton(const DRAWITEMSTRUCT* dis) {
     bool primary = (dis->CtlID == IDC_RUN);
     bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
-    bool hover = primary ? g.hoverRun : g.hoverCopy;
+    bool hover = (dis->CtlID == IDC_RUN) ? g.hoverRun : (dis->CtlID == IDC_BROWSE) ? g.hoverBrowse : g.hoverCopy;
 
     COLORREF fill, text, border;
     if (primary) {
@@ -1161,6 +1357,9 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g.copyBtn = CreateWindowExW(0, L"BUTTON", L"Copy log",
                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_COPY, inst, nullptr);
+            g.browseBtn = CreateWindowExW(0, L"BUTTON", L"Select bait",
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                          0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BROWSE, inst, nullptr);
 
             SendMessageW(g.combo, WM_SETFONT, (WPARAM)g.fCombo, TRUE);
             SendMessageW(g.combo, CB_SETDROPPEDWIDTH, (WPARAM)(int)(700 * g.scale + 0.5), 0);
@@ -1174,6 +1373,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
             g.runProc = (WNDPROC)SetWindowLongPtrW(g.runBtn, GWLP_WNDPROC, (LONG_PTR)hoverProc);
             g.copyProc = (WNDPROC)SetWindowLongPtrW(g.copyBtn, GWLP_WNDPROC, (LONG_PTR)hoverProc);
+            g.browseProc = (WNDPROC)SetWindowLongPtrW(g.browseBtn, GWLP_WNDPROC, (LONG_PTR)hoverProc);
 
             layoutControls();
             refreshBaits();
@@ -1189,7 +1389,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         case WM_DRAWITEM: {
             const DRAWITEMSTRUCT* dis = (const DRAWITEMSTRUCT*)lParam;
-            if (dis && (dis->CtlID == IDC_RUN || dis->CtlID == IDC_COPY)) {
+            if (dis && (dis->CtlID == IDC_RUN || dis->CtlID == IDC_COPY || dis->CtlID == IDC_BROWSE)) {
                 drawOwnerButton(dis);
                 return TRUE;
             }
@@ -1227,6 +1427,8 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 startTest();
             } else if (id == IDC_COPY && HIWORD(wParam) == BN_CLICKED) {
                 copyLogToClipboard();
+            } else if (id == IDC_BROWSE && HIWORD(wParam) == BN_CLICKED) {
+                browseBait();
             } else if (id == IDC_COMBO && HIWORD(wParam) == CBN_SELCHANGE) {
                 InvalidateRect(g.combo, nullptr, TRUE);
             }
@@ -1237,14 +1439,19 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g.running = false;
             g.hoverRun = false;
             g.hoverCopy = false;
+            g.hoverBrowse = false;
             EnableWindow(g.runBtn, TRUE);
             EnableWindow(g.copyBtn, TRUE);
+            EnableWindow(g.browseBtn, TRUE);
             InvalidateRect(g.runBtn, nullptr, TRUE);
             InvalidateRect(g.copyBtn, nullptr, TRUE);
+            InvalidateRect(g.browseBtn, nullptr, TRUE);
             refreshBaits();
             if (r) {
                 SetWindowTextW(g.log, u8to16(r->log).c_str());
-                if (r->passed) {
+                if (!r->statusText.empty()) {
+                    setStatus(r->statusText.c_str(), r->statusKind);
+                } else if (r->passed) {
                     setStatus(L"PASS - ABA marked the alert as a test.", STATUS_PASS);
                 } else {
                     setStatus(L"FAIL - ABA did not mark the alert as a test.", STATUS_FAIL);
