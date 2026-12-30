@@ -30,6 +30,7 @@ import (
 	"github.com/vulnix0x4/a-better-antivirus/internal/procinfo"
 	"github.com/vulnix0x4/a-better-antivirus/internal/provenance"
 	"github.com/vulnix0x4/a-better-antivirus/internal/respond"
+	"github.com/vulnix0x4/a-better-antivirus/internal/safefile"
 	"github.com/vulnix0x4/a-better-antivirus/internal/streamer"
 	"github.com/vulnix0x4/a-better-antivirus/internal/svcctl"
 	"github.com/vulnix0x4/a-better-antivirus/internal/trust"
@@ -889,10 +890,19 @@ func ignoreCmd() *cobra.Command {
 			if err := requireAdmin(); err != nil {
 				return err
 			}
-			if why := tricksRuleProblem(args[0], signer, tricks); why != "" {
+			r := config.IgnoreRule{Path: args[0], Signer: signer, Note: note, Tricks: tricks}
+			if tricks && signer == "" && (&classify.Classifier{Env: classify.DefaultEnv()}).UserWritable(args[0]) {
+				// A program in a folder you can write to is pinned to this exact
+				// file (its SHA-256): a different file put at that path later
+				// does not match. A file that can't be pinned (a glob, or one
+				// that isn't there) keeps the --signer rule.
+				sum, _ := safefile.Fingerprint(args[0], fingerprintRead, fingerprintMax)
+				r.SHA256 = strings.ToLower(sum)
+			}
+			if why := tricksRuleProblem(r.Path, r.Signer, r.SHA256, r.Tricks); why != "" {
 				return exitf("%s", why)
 			}
-			return addIgnore(config.IgnoreRule{Path: args[0], Signer: signer, Note: note, Tricks: tricks})
+			return addIgnore(r)
 		},
 	}
 	add.Flags().StringVar(&signer, "signer", "", "also require this code-signing publisher (recommended)")
@@ -953,9 +963,10 @@ func ignoreCmd() *cobra.Command {
 // tricksRuleProblem says why a rule may not allow evasion-like reads ("" if
 // it may). Such a rule is the one thing that lets a program read baits unseen,
 // so it has to name a program nothing else can pass for: one with a publisher,
-// or one in a folder only administrators can write to.
-func tricksRuleProblem(pattern, signer string, tricks bool) string {
-	if !tricks || signer != "" {
+// one in a folder only administrators can write to, or one pinned to its exact
+// file (sha256, set for a file outside those folders).
+func tricksRuleProblem(pattern, signer, sha256 string, tricks bool) string {
+	if !tricks || signer != "" || sha256 != "" {
 		return ""
 	}
 	if (&classify.Classifier{Env: classify.DefaultEnv()}).UserWritable(pattern) {
