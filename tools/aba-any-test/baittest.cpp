@@ -12,13 +12,13 @@
 //      FILE_COMPLETE_IF_OPLOCKED and reads it. That is the ghost-open bypass:
 //      ABA's instant guard does not pause the open and does not name the
 //      reader as the opener. The copy then stays alive and writes a report.
-//   4. With administrator rights: writes pending-test.json for that copy (PID,
-//      exact process start FILETIME, bait path, start time) so ABA marks the
-//      alert as a test.
-//   5. Waits for the alert (from the Security 4663 audit log, a short time
-//      after the read) and shows its details, actions and autopsy (what ABA
-//      found while the program was frozen). Without administrator rights the
-//      alert files cannot be read, so those details are not shown.
+//   4. The copy exits right after the read, like short-lived malware, so ABA
+//      has no process left to freeze.
+//   5. With administrator rights: waits for the alert (from the Security 4663
+//      audit log, a short time after the read) and shows its details, actions
+//      and autopsy (what ABA found while the program was frozen). Without
+//      administrator rights the alert files cannot be read, so those details
+//      are not shown.
 
 #ifndef UNICODE
 #define UNICODE
@@ -293,7 +293,8 @@ static HANDLE ntOpen(const std::wstring& path, DWORD access, DWORD options, NT_S
 // Reader mode of the temp copy: wait, then read the bait the way the
 // ghost-open bypass does. Keep an attribute-only handle open, then open the
 // bait for reading with FILE_COMPLETE_IF_OPLOCKED so Windows does not pause
-// the open. Read the bait, write a small report, stay alive.
+// the open. Read the bait, write a small report, then exit at once (like
+// short-lived malware, so ABA has no process left to freeze).
 static int runReader(const std::wstring& target) {
     Sleep(2000);
 
@@ -365,8 +366,6 @@ static int runReader(const std::wstring& target) {
         if (fileSize > got) line("  ... (shortened)");
     }
     writeFileBytes(reportPath, rep);
-
-    Sleep(60000);
     return 0;
 }
 
@@ -559,8 +558,7 @@ static TestResult runTest(const std::string& chosenTarget, bool dataAccessOk) {
 
     // Copy this program to Temp as "aba-external test <numbers>.exe" and run
     // that copy as the reader. It waits 2 s, opens the bait the ghost-open
-    // way, reads it, then stays alive so ABA can still identify it when it
-    // handles the read.
+    // way, reads it, writes its report, and exits at once.
     std::wstring selfPath = selfExePath();
     std::wstring readerPath = tempDir() + L"aba-external test " + randomNumbers() + L".exe";
     if (selfPath.empty() || !CopyFileW(selfPath.c_str(), readerPath.c_str(), TRUE)) {
@@ -595,47 +593,25 @@ static TestResult runTest(const std::string& chosenTarget, bool dataAccessOk) {
     std::wstring reportPath = stageDir + L"\\aba-test-result.txt";
     DeleteFileW(reportPath.c_str());
 
-    FILETIME runStartFt{};
-    GetSystemTimePreciseAsFileTime(&runStartFt);
-    std::string sinceIso = fileTimeToIso(u64ToFileTime(fileTimeToU64(runStartFt) - 10000000ULL));
-
-    std::wstring testFile = dataDir + L"\\pending-test.json";
     std::wstring alertsDir = dataDir + L"\\alerts";
 
     // Alert files already there before this run are not looked at.
     std::vector<std::string> oldAlerts;
-
-    unsigned long long created = 0;
-    {
-        FILETIME cft{}, eft{}, kft{}, uft{};
-        if (GetProcessTimes(pi.hProcess, &cft, &eft, &kft, &uft)) created = fileTimeToU64(cft);
-    }
-
     if (dataAccessOk) {
         for (const AlertFile& f : listAlerts(alertsDir)) oldAlerts.push_back(lowerAscii(u16to8(f.path)));
-
-        // Register the reader as the test process before it reads the bait,
-        // so ABA marks the alert as a test.
-        char pids[32];
-        snprintf(pids, sizeof pids, "%lu", (unsigned long)pi.dwProcessId);
-        if (created != 0) {
-            std::string rec = "{\"pid\":" + std::string(pids) + ",\"nonce\":\"" + pids +
-                              "\",\"since\":\"" + sinceIso + "\",\"created\":" + std::to_string(created) +
-                              ",\"target\":\"" + jsonEscape(target) + "\"}";
-            if (!writeFileBytes(testFile, rec))
-                addLine(log, "Note: could not write pending-test.json (error " + std::to_string(GetLastError()) + ").");
-        }
-        addLine(log, "The reader is registered in pending-test.json, so ABA will mark the alert as a test.");
-    } else {
-        addLine(log, "Not running as administrator: the FileAccessMonitor folder cannot be read.");
-        addLine(log, "pending-test.json cannot be written (ABA may mark the alert as a real alert),");
-        addLine(log, "and alert files cannot be read, so the alert details and findings are not shown.");
     }
 
     addLine(log, "The reader holds an attribute-only handle on the bait, then opens it for reading with");
     addLine(log, "FILE_COMPLETE_IF_OPLOCKED. That is the ghost-open bypass: ABA's instant guard does not");
     addLine(log, "pause the open and does not name the reader as the opener. The read is not frozen first.");
-    addLine(log, "Windows still writes the read to the Security log (4663), so ABA alerts a short time later.");
+    addLine(log, "The reader exits right after the read, like short-lived malware. ABA cannot freeze a");
+    addLine(log, "process that is already gone. Windows still writes the read to the Security log (4663),");
+    addLine(log, "so ABA alerts a short time later, as an ordinary alert (the reader has exited, so");
+    addLine(log, "pending-test.json cannot match it).");
+    if (!dataAccessOk) {
+        addLine(log, "Not running as administrator: the FileAccessMonitor folder cannot be read,");
+        addLine(log, "so the alert details and findings are not shown. Run as administrator to see them.");
+    }
 
     // Wait for the read (about 2 s) and for ABA to alert about it (from the
     // Security 4663 audit log), up to 15 s. Without access to the alert
@@ -756,13 +732,6 @@ static TestResult runTest(const std::string& chosenTarget, bool dataAccessOk) {
         } else {
             addLine(log, "  not filled in yet. Open the alert file above to see the latest copy.");
         }
-
-        if (alertTest) {
-            res.passed = true;
-            addLine(log, "PASS: ABA marked the alert as a test.");
-        } else {
-            addLine(log, "FAIL: ABA marked the alert as an ordinary alert.");
-        }
     }
 
     // Show the reader's report: whether the ghost open worked, and how much
@@ -793,24 +762,17 @@ static TestResult runTest(const std::string& chosenTarget, bool dataAccessOk) {
     if (gotPos != std::string::npos) gotBytes = strtoull(report.c_str() + gotPos + 13, nullptr, 10);
 
     if (dataAccessOk) {
-        // Remove our own leftover record, if the service did not.
-        std::string leftText;
-        if (readFileBytes(testFile, leftText)) {
-            mini_json::Value left;
-            if (mini_json::parse(leftText, left, nullptr) &&
-                jint(&left, "pid", -1) == (long long)pi.dwProcessId &&
-                jint(&left, "created", -1) == (long long)created) {
-                deleteFile(testFile);
-            }
-        }
         if (gotBytes > 0) {
-            addLine(log, "The reader read " + std::to_string(gotBytes) + " bytes through the ghost open before ABA alerted.");
+            addLine(log, "The reader read " + std::to_string(gotBytes) + " bytes through the ghost open and exited.");
         }
-        if (found && alertTest) {
-            res.statusText = L"PASS - ABA marked the alert as a test.";
+        if (found && gotBytes > 0) {
+            res.passed = true;
+            addLine(log, "PASS: the reader read the bait and exited before ABA could freeze it; the alert came after the read.");
+            res.statusText = L"PASS - the reader read the bait and exited. ABA alerted after the read.";
             res.statusKind = STATUS_PASS;
         } else if (found) {
-            res.statusText = L"FAIL - ABA marked the alert as an ordinary alert.";
+            addLine(log, "FAIL: the alert was found, but the reader did not read the bait.");
+            res.statusText = L"FAIL - the reader did not read the bait.";
             res.statusKind = STATUS_FAIL;
         } else {
             res.statusText = L"FAIL - no alert was found for the bait.";
@@ -819,7 +781,7 @@ static TestResult runTest(const std::string& chosenTarget, bool dataAccessOk) {
     } else {
         res.passed = gotBytes > 0;
         if (gotBytes > 0) {
-            addLine(log, "The reader read " + std::to_string(gotBytes) + " bytes through the ghost open.");
+            addLine(log, "The reader read " + std::to_string(gotBytes) + " bytes through the ghost open and exited.");
             res.statusText = L"Finished without administrator. Run as administrator to see the alert details.";
         } else {
             addLine(log, "The reader did not report a completed read.");
