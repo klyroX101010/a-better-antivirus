@@ -330,8 +330,11 @@ static int runReader(const std::wstring& target) {
 
     DWORD got = 0;
     bool readOk = false;
+    unsigned long long fileSize = 0;
+    char buf[512];
     if (rd != INVALID_HANDLE_VALUE) {
-        char buf[512];
+        LARGE_INTEGER sz{};
+        if (GetFileSizeEx(rd, &sz)) fileSize = (unsigned long long)sz.QuadPart;
         readOk = ReadFile(rd, buf, sizeof buf, &got, nullptr) != FALSE;
         CloseHandle(rd);
     }
@@ -339,6 +342,28 @@ static int runReader(const std::wstring& target) {
 
     line("reader read: " + std::to_string((unsigned long)got) + " bytes");
     line(std::string("read succeeded: ") + (readOk ? "yes" : "no"));
+
+    // Show the start of what the reader got: the text of the bait.
+    if (readOk && got > 0) {
+        line("bait content (" + std::to_string(fileSize) + " bytes):");
+        std::string cur;
+        auto flush = [&]() {
+            line("  " + cur);
+            cur.clear();
+        };
+        for (DWORD i = 0; i < got; ++i) {
+            unsigned char c = (unsigned char)buf[i];
+            if (c == '\r') continue;
+            if (c == '\n') {
+                if (!cur.empty()) flush();
+                continue;
+            }
+            if (c < 0x20 && c != '\t') c = '.';
+            cur += (char)c;
+        }
+        if (!cur.empty()) flush();
+        if (fileSize > got) line("  ... (shortened)");
+    }
     writeFileBytes(reportPath, rep);
 
     Sleep(60000);
