@@ -40,6 +40,7 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <aclapi.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -318,10 +319,17 @@ static int runReader(const std::wstring& target) {
     HANDLE attr = ntOpen(target, 0x80 /* FILE_READ_ATTRIBUTES */, 0, &st);
     line(std::string("attribute handle: ") + (attr != INVALID_HANDLE_VALUE ? "opened" : ("failed, status " + statusText(st))));
 
-    // 2. Let ABA's guard arm again while this program holds the file. Its
-    //    "before" list then has this program's PID, so the guard will not
-    //    treat it as a new holder afterwards.
-    Sleep(600);
+    // 2. A "look": read the bait's permissions only (READ_CONTROL). ABA's
+    //    guard lets that kind of open through and puts its guard back on the
+    //    file. Arming records the programs that hold the file, so this
+    //    program (the attribute handle above) goes into the guard's "before"
+    //    list. The guard then does not treat it as a new holder afterwards.
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    DWORD lookErr = GetNamedSecurityInfoW(target.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                          nullptr, nullptr, nullptr, nullptr, &sd);
+    if (sd) LocalFree(sd);
+    line(std::string("permissions look: ") + (lookErr == ERROR_SUCCESS ? "done" : ("failed, error " + std::to_string((unsigned long)lookErr))));
+    Sleep(500);
 
     // 3. Open for reading and ask Windows not to pause the open (ghost open).
     HANDLE rd = ntOpen(target, 0x1 /* FILE_READ_DATA */, 0x100 /* FILE_COMPLETE_IF_OPLOCKED */, &st);
