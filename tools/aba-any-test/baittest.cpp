@@ -40,7 +40,6 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
-#include <commdlg.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -63,7 +62,6 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
-#pragma comment(lib, "comdlg32.lib")
 
 // ---------------------------------------------------------------- helpers
 
@@ -802,7 +800,7 @@ static const int IDC_COPY = 102;
 static const int IDC_STATUS = 103;
 static const int IDC_LOG = 104;
 static const int IDC_COMBO = 108;
-static const int IDC_BROWSE = 109;
+static const int IDC_PATH = 110;
 
 static const COLORREF C_BG = RGB(15, 20, 27);
 static const COLORREF C_LINE = RGB(34, 44, 60);
@@ -827,9 +825,10 @@ struct UI {
     HWND log = nullptr;
     HWND runBtn = nullptr;
     HWND copyBtn = nullptr;
-    HWND browseBtn = nullptr;
+    HWND pathEdit = nullptr;
     bool dataAccess = false;      // can read and write the FileAccessMonitor folder
-    std::wstring manualBait;      // bait chosen by hand (no administrator)
+    std::wstring manualBait;      // bait typed by hand (no administrator)
+    HBRUSH editBrush = nullptr;
     HFONT fTitle = nullptr;
     HFONT fSub = nullptr;
     HFONT fLabel = nullptr;
@@ -842,10 +841,8 @@ struct UI {
     std::wstring statusText = L"Ready. Pick a bait, then click Run test.";
     bool hoverRun = false;
     bool hoverCopy = false;
-    bool hoverBrowse = false;
     WNDPROC runProc = nullptr;
     WNDPROC copyProc = nullptr;
-    WNDPROC browseProc = nullptr;
     double scale = 1.0;
     bool running = false;
     std::thread worker;
@@ -873,9 +870,8 @@ static void layoutControls() {
     auto S = [](int v) -> int { return (int)(v * g.scale + 0.5); };
 
     int m = S(24);
-    int browseW = S(150), gap = S(10);
-    MoveWindow(g.combo, m, S(132), W - 2 * m - browseW - gap, S(236), TRUE);
-    if (g.browseBtn) MoveWindow(g.browseBtn, W - m - browseW, S(132), browseW, S(32), TRUE);
+    MoveWindow(g.combo, m, S(132), W - 2 * m, S(236), TRUE);
+    if (g.pathEdit) MoveWindow(g.pathEdit, m, S(132), W - 2 * m, S(30), TRUE);
 
     int bh = S(38), bw = S(150), cw = S(118);
     int btnY = H - m - bh;
@@ -936,11 +932,22 @@ static bool checkDataAccess(const std::wstring& dataDir, std::wstring& why) {
     return true;
 }
 
+// Trims spaces and surrounding quotes from a typed path.
+static std::wstring trimPath(std::wstring s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == L' ' || s[a] == L'\t')) ++a;
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) --b;
+    s = s.substr(a, b - a);
+    if (s.size() >= 2 && s.front() == L'"' && s.back() == L'"') s = s.substr(1, s.size() - 2);
+    return s;
+}
+
 // Fills the bait list from state.json when the app can read the data folder.
-// Without that access (no administrator), the bait is chosen by hand with
-// the Select bait button.
+// Without that access (no administrator), the bait path is typed by hand.
+// No file dialog is used: the dialog's shell code opens the file it browses,
+// and ABA would flag and freeze this app for that read.
 static void refreshBaits() {
-    if (!g.combo) return;
+    if (!g.combo || !g.pathEdit) return;
     std::string keepPath;
     int cur = (int)SendMessageW(g.combo, CB_GETCURSEL, 0, 0);
     if (cur >= 0 && cur < (int)g.choices.size()) keepPath = g.choices[cur].path;
@@ -952,6 +959,7 @@ static void refreshBaits() {
     std::wstring accessWhy;
     g.dataAccess = checkDataAccess(dataDir, accessWhy);
 
+    bool listMode = false;
     if (g.dataAccess) {
         std::string stateText;
         bool stateOk = readFileBytes(dataDir + L"\\state.json", stateText);
@@ -970,106 +978,72 @@ static void refreshBaits() {
                 }
             }
         }
-
-        int select = 0;
-        for (size_t i = 0; i < g.choices.size(); ++i) {
-            std::wstring item = u8to16(g.choices[i].text);
-            SendMessageW(g.combo, CB_ADDSTRING, 0, (LPARAM)item.c_str());
-            if (!keepPath.empty() && samePath(g.choices[i].path, keepPath)) select = (int)i;
-        }
         if (!g.choices.empty()) {
+            listMode = true;
+            int select = 0;
+            for (size_t i = 0; i < g.choices.size(); ++i) {
+                std::wstring item = u8to16(g.choices[i].text);
+                SendMessageW(g.combo, CB_ADDSTRING, 0, (LPARAM)item.c_str());
+                if (!keepPath.empty() && samePath(g.choices[i].path, keepPath)) select = (int)i;
+            }
             SendMessageW(g.combo, CB_SETCURSEL, (WPARAM)select, 0);
             EnableWindow(g.combo, TRUE);
             if (g.runBtn) EnableWindow(g.runBtn, TRUE);
-            if (g.browseBtn) EnableWindow(g.browseBtn, TRUE);
             if (g.statusKind == STATUS_FAIL) {
                 setStatus(L"Ready. Pick a bait, then click Run test.", STATUS_IDLE);
             }
-        } else {
-            EnableWindow(g.combo, FALSE);
-            if (g.runBtn) EnableWindow(g.runBtn, FALSE);
-            if (g.browseBtn) EnableWindow(g.browseBtn, TRUE);
-            if (!stateOk) {
-                setStatus(L"Cannot read state.json. Use Select bait to pick a bait by hand.", STATUS_FAIL);
-            } else {
-                setStatus(L"No active bait found. Use Select bait to pick a bait by hand.", STATUS_FAIL);
-            }
-        }
-    } else {
-        // No administrator: the data folder is not readable, so the bait must
-        // be picked by hand.
-        BaitItem item;
-        item.path = u16to8(g.manualBait);
-        item.text = g.manualBait.empty() ? std::string("(no bait selected - click Select bait)")
-                                         : "manual  |  " + item.path;
-        g.choices.push_back(item);
-        std::wstring w = u8to16(item.text);
-        SendMessageW(g.combo, CB_ADDSTRING, 0, (LPARAM)w.c_str());
-        SendMessageW(g.combo, CB_SETCURSEL, 0, 0);
-        EnableWindow(g.combo, FALSE);
-        if (g.browseBtn) EnableWindow(g.browseBtn, TRUE);
-        if (g.runBtn) EnableWindow(g.runBtn, g.manualBait.empty() ? FALSE : TRUE);
-        if (g.manualBait.empty()) {
-            setStatus(L"Not running as administrator. Click Select bait to pick a bait file.", STATUS_IDLE);
-        } else {
-            setStatus(L"Not running as administrator. Click Run test to start.", STATUS_IDLE);
         }
     }
-    InvalidateRect(g.combo, nullptr, TRUE);
-}
 
-// Lets the user pick any bait file by hand (also works without administrator).
-static void browseBait() {
-    if (g.running || !g.hwnd) return;
-    wchar_t file[MAX_PATH * 4] = L"";
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof ofn;
-    ofn.hwndOwner = g.hwnd;
-    ofn.lpstrFilter = L"All files\0*.*\0";
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = (DWORD)(sizeof file / sizeof file[0]);
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    ofn.lpstrTitle = L"Select a bait file to test";
-    if (!GetOpenFileNameW(&ofn)) return;
-    g.manualBait = file;
-    if (g.dataAccess) {
-        // Administrator: show the picked file instead of the state.json list.
-        BaitItem item;
-        item.path = u16to8(g.manualBait);
-        item.text = "manual  |  " + item.path;
-        g.choices.clear();
-        SendMessageW(g.combo, CB_RESETCONTENT, 0, 0);
-        g.choices.push_back(item);
-        std::wstring w = u8to16(item.text);
-        SendMessageW(g.combo, CB_ADDSTRING, 0, (LPARAM)w.c_str());
-        SendMessageW(g.combo, CB_SETCURSEL, 0, 0);
-        EnableWindow(g.combo, TRUE);
-        if (g.runBtn) EnableWindow(g.runBtn, TRUE);
-        setStatus(L"Bait selected by hand. Click Run test to start.", STATUS_IDLE);
+    if (listMode) {
+        ShowWindow(g.combo, SW_SHOW);
+        ShowWindow(g.pathEdit, SW_HIDE);
     } else {
-        refreshBaits();
+        // No list (no administrator, or no bait found): type or paste the
+        // full path of a bait file.
+        ShowWindow(g.combo, SW_HIDE);
+        ShowWindow(g.pathEdit, SW_SHOW);
+        wchar_t buf[1024];
+        int n = GetWindowTextW(g.pathEdit, buf, 1024);
+        std::wstring typed = trimPath(std::wstring(buf, (size_t)(n > 0 ? n : 0)));
+        bool hasPath = !typed.empty();
+        if (g.runBtn) EnableWindow(g.runBtn, hasPath ? TRUE : FALSE);
+        if (!g.dataAccess) {
+            setStatus(hasPath ? L"Not running as administrator. Click Run test to start."
+                              : L"Not running as administrator. Paste the full path of a bait file.", STATUS_IDLE);
+        } else if (hasPath) {
+            setStatus(L"Ready. Click Run test to start.", STATUS_IDLE);
+        } else {
+            setStatus(L"No active bait found. Paste the full path of a bait file.", STATUS_FAIL);
+        }
     }
     InvalidateRect(g.combo, nullptr, TRUE);
+    if (g.pathEdit) InvalidateRect(g.pathEdit, NULL, TRUE);
 }
 
 static void startTest() {
     if (g.running) return;
     std::string target;
-    int sel = (int)SendMessageW(g.combo, CB_GETCURSEL, 0, 0);
-    if (sel >= 0 && sel < (int)g.choices.size()) target = g.choices[sel].path;
-    if (target.empty()) target = u16to8(g.manualBait);
+    if (IsWindowVisible(g.combo)) {
+        int sel = (int)SendMessageW(g.combo, CB_GETCURSEL, 0, 0);
+        if (sel >= 0 && sel < (int)g.choices.size()) target = g.choices[sel].path;
+    } else {
+        wchar_t buf[1024];
+        int n = GetWindowTextW(g.pathEdit, buf, 1024);
+        g.manualBait = trimPath(std::wstring(buf, (size_t)(n > 0 ? n : 0)));
+        if (!g.manualBait.empty()) target = u16to8(g.manualBait);
+    }
     if (target.empty()) return;
 
     g.running = true;
     EnableWindow(g.runBtn, FALSE);
     EnableWindow(g.copyBtn, FALSE);
-    EnableWindow(g.browseBtn, FALSE);
     EnableWindow(g.combo, FALSE);
+    EnableWindow(g.pathEdit, FALSE);
     setStatus(L"Running the test. This takes about 15 seconds...", STATUS_RUN);
     SetWindowTextW(g.log, L"Preparing the test...\r\n");
     InvalidateRect(g.runBtn, nullptr, TRUE);
     InvalidateRect(g.copyBtn, nullptr, TRUE);
-    InvalidateRect(g.browseBtn, nullptr, TRUE);
     if (g.worker.joinable()) g.worker.join();
     HWND hwnd = g.hwnd;
     bool access = g.dataAccess;
@@ -1081,8 +1055,9 @@ static void startTest() {
 
 // Draws the pressed/hover state of the owner-drawn buttons.
 static LRESULT CALLBACK hoverProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) {
-    WNDPROC old = (h == g.runBtn) ? g.runProc : (h == g.browseBtn) ? g.browseProc : g.copyProc;
-    bool& hv = (h == g.runBtn) ? g.hoverRun : (h == g.browseBtn) ? g.hoverBrowse : g.hoverCopy;
+    bool primary = (h == g.runBtn);
+    WNDPROC old = primary ? g.runProc : g.copyProc;
+    bool& hv = primary ? g.hoverRun : g.hoverCopy;
     if (msg == WM_MOUSEMOVE) {
         if (!hv) {
             hv = true;
@@ -1220,7 +1195,7 @@ static void drawOwnerButton(const DRAWITEMSTRUCT* dis) {
     bool primary = (dis->CtlID == IDC_RUN);
     bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
-    bool hover = (dis->CtlID == IDC_RUN) ? g.hoverRun : (dis->CtlID == IDC_BROWSE) ? g.hoverBrowse : g.hoverCopy;
+    bool hover = primary ? g.hoverRun : g.hoverCopy;
 
     COLORREF fill, text, border;
     if (primary) {
@@ -1328,6 +1303,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g.fBtn = makeFont(10, 600, L"Segoe UI", dpi);
             g.fCombo = makeFont(10, FW_NORMAL, L"Segoe UI", dpi);
             g.logBrush = CreateSolidBrush(C_LOG_BG);
+            g.editBrush = CreateSolidBrush(C_FIELD);
 
             HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
             g.combo = CreateWindowExW(0, L"COMBOBOX", L"",
@@ -1344,13 +1320,15 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g.copyBtn = CreateWindowExW(0, L"BUTTON", L"Copy log",
                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                         0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_COPY, inst, nullptr);
-            g.browseBtn = CreateWindowExW(0, L"BUTTON", L"Select bait",
-                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                          0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BROWSE, inst, nullptr);
+            g.pathEdit = CreateWindowExW(0, L"EDIT", L"",
+                                         WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                                         0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_PATH, inst, nullptr);
 
             SendMessageW(g.combo, WM_SETFONT, (WPARAM)g.fCombo, TRUE);
             SendMessageW(g.combo, CB_SETDROPPEDWIDTH, (WPARAM)(int)(700 * g.scale + 0.5), 0);
             SendMessageW(g.log, WM_SETFONT, (WPARAM)g.fLog, TRUE);
+            SendMessageW(g.pathEdit, WM_SETFONT, (WPARAM)g.fCombo, TRUE);
+            SendMessageW(g.pathEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Paste the full path of a bait file");
 
             // Dark title bar, dark drop-down and dark scrollbar where Windows allows it.
             BOOL dark = TRUE;
@@ -1360,7 +1338,6 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
             g.runProc = (WNDPROC)SetWindowLongPtrW(g.runBtn, GWLP_WNDPROC, (LONG_PTR)hoverProc);
             g.copyProc = (WNDPROC)SetWindowLongPtrW(g.copyBtn, GWLP_WNDPROC, (LONG_PTR)hoverProc);
-            g.browseProc = (WNDPROC)SetWindowLongPtrW(g.browseBtn, GWLP_WNDPROC, (LONG_PTR)hoverProc);
 
             layoutControls();
             refreshBaits();
@@ -1376,7 +1353,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         case WM_DRAWITEM: {
             const DRAWITEMSTRUCT* dis = (const DRAWITEMSTRUCT*)lParam;
-            if (dis && (dis->CtlID == IDC_RUN || dis->CtlID == IDC_COPY || dis->CtlID == IDC_BROWSE)) {
+            if (dis && (dis->CtlID == IDC_RUN || dis->CtlID == IDC_COPY)) {
                 drawOwnerButton(dis);
                 return TRUE;
             }
@@ -1408,14 +1385,30 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             break;
         }
+        case WM_CTLCOLOREDIT: {
+            HWND c = (HWND)lParam;
+            if (c == g.pathEdit) {
+                HDC dc = (HDC)wParam;
+                SetTextColor(dc, g.running ? C_MUTED : C_TEXT);
+                SetBkColor(dc, C_FIELD);
+                return (LRESULT)(INT_PTR)g.editBrush;
+            }
+            break;
+        }
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             if (id == IDC_RUN && HIWORD(wParam) == BN_CLICKED) {
                 startTest();
             } else if (id == IDC_COPY && HIWORD(wParam) == BN_CLICKED) {
                 copyLogToClipboard();
-            } else if (id == IDC_BROWSE && HIWORD(wParam) == BN_CLICKED) {
-                browseBait();
+            } else if (id == IDC_PATH && HIWORD(wParam) == EN_CHANGE) {
+                if (!g.running && g.runBtn && !IsWindowVisible(g.combo)) {
+                    wchar_t buf[1024];
+                    int n = GetWindowTextW(g.pathEdit, buf, 1024);
+                    std::wstring t = trimPath(std::wstring(buf, (size_t)(n > 0 ? n : 0)));
+                    EnableWindow(g.runBtn, t.empty() ? FALSE : TRUE);
+                    InvalidateRect(g.runBtn, nullptr, TRUE);
+                }
             } else if (id == IDC_COMBO && HIWORD(wParam) == CBN_SELCHANGE) {
                 InvalidateRect(g.combo, nullptr, TRUE);
             }
@@ -1426,13 +1419,12 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g.running = false;
             g.hoverRun = false;
             g.hoverCopy = false;
-            g.hoverBrowse = false;
             EnableWindow(g.runBtn, TRUE);
             EnableWindow(g.copyBtn, TRUE);
-            EnableWindow(g.browseBtn, TRUE);
+            EnableWindow(g.combo, TRUE);
+            EnableWindow(g.pathEdit, TRUE);
             InvalidateRect(g.runBtn, nullptr, TRUE);
             InvalidateRect(g.copyBtn, nullptr, TRUE);
-            InvalidateRect(g.browseBtn, nullptr, TRUE);
             refreshBaits();
             if (r) {
                 SetWindowTextW(g.log, u8to16(r->log).c_str());
